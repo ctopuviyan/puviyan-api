@@ -1,34 +1,69 @@
 const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+const { parse } = require("csv-parse/sync");
 
-const FACTOR_LIBRARY_VERSION = "PIA-TREE-CARBON-FACTORS-V1";
+const FACTOR_LIBRARY_VERSION = "PIA-TREE-CARBON-FACTORS-V2";
 const METHODOLOGY_VERSION = "modelled_linear_allocation_v2_provisional_survival";
 const FACTOR_SOURCE =
-  "PIA Tree Carbon Impact MVP factor library; conservative planning factors supplied by the product owner (low confidence, not verified credits).";
+  "TreePlantingCO2e_IamPuviyanOrg_PIA.csv; product-provided planning factors and source notes (not verified credits).";
 const CREDITING_PERIOD_YEARS = 20;
 const DAYS_PER_YEAR = 365.25;
 const CREDITING_PERIOD_DAYS = CREDITING_PERIOD_YEARS * DAYS_PER_YEAR;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-const FACTORS = [
-  { id: "TEC-GRANDIS-V1", species: "Teak", scientificName: "Tectona grandis", aliases: ["teak", "tectona grandis"], nativeStatus: "Native / naturalised in India", lifetimeTonnes: 0.5, annualKg: 25, confidence: "Low" },
-  { id: "AZA-INDICA-V1", species: "Neem", scientificName: "Azadirachta indica", aliases: ["neem", "azadirachta indica"], nativeStatus: "Native to Indian subcontinent", lifetimeTonnes: 0.35, annualKg: 17.5, confidence: "Low" },
-  { id: "MAN-INDICA-V1", species: "Mango", scientificName: "Mangifera indica", aliases: ["mango", "mangifera indica"], nativeStatus: "Cultivated / native region", lifetimeTonnes: 0.4, annualKg: 20, confidence: "Low" },
-  { id: "SYZ-CUMINI-V1", species: "Jamun", scientificName: "Syzygium cumini", aliases: ["jamun", "syzygium cumini"], nativeStatus: "Native to Indian subcontinent", lifetimeTonnes: 0.35, annualKg: 17.5, confidence: "Low" },
-  { id: "FIC-RELIGIOSA-V1", species: "Peepal", scientificName: "Ficus religiosa", aliases: ["peepal", "ficus religiosa"], nativeStatus: "Native to Indian subcontinent", lifetimeTonnes: 0.6, annualKg: 30, confidence: "Low" },
-  { id: "FIC-BENGHALENSIS-V1", species: "Banyan", scientificName: "Ficus benghalensis", aliases: ["banyan", "ficus benghalensis"], nativeStatus: "Native to Indian subcontinent", lifetimeTonnes: 0.8, annualKg: 40, confidence: "Low" },
-  { id: "TER-ARJUNA-V1", species: "Arjun", scientificName: "Terminalia arjuna", aliases: ["arjun", "terminalia arjuna"], nativeStatus: "Native to Indian subcontinent", lifetimeTonnes: 0.4, annualKg: 20, confidence: "Low" },
-  { id: "PON-PINNATA-V1", species: "Karanj", scientificName: "Pongamia pinnata", aliases: ["karanj", "pongamia pinnata"], nativeStatus: "Native to Indian subcontinent", lifetimeTonnes: 0.4, annualKg: 20, confidence: "Low" },
-  { id: "DAL-SISSOO-V1", species: "Shisham", scientificName: "Dalbergia sissoo", aliases: ["shisham", "dalbergia sissoo"], nativeStatus: "Native to Indian subcontinent", lifetimeTonnes: 0.45, annualKg: 22.5, confidence: "Low" },
-];
+const FACTOR_CSV_PATH = path.join(__dirname, "..", "data", "pia-tree-carbon-factors.csv");
+const factorRows = parse(fs.readFileSync(FACTOR_CSV_PATH), {
+  columns: true,
+  skip_empty_lines: true,
+  bom: true,
+  trim: true,
+});
+const numericValue = (value) => {
+  const parsed = Number.parseFloat(String(value || "").replace(/,/g, ""));
+  return Number.isFinite(parsed) ? parsed : null;
+};
+const FACTORS = factorRows
+  .filter((row) => row["Factor ID"] !== "GLOBAL-TREE-FALLBACK-V1")
+  .map((row) => {
+    const suppliedScientificName = String(row["Scientific name"] || "").trim();
+    const suppliedSpecies = String(row.Species || "").trim();
+    // The supplied CSV placed Melia dubia's common name in the scientific-name
+    // column. Keep that common name searchable while returning the accepted name.
+    const reversedCommonName = suppliedSpecies.toLowerCase() === "melia dubia" &&
+      suppliedScientificName.toLowerCase() === "malabar neem";
+    const species = reversedCommonName ? suppliedScientificName : suppliedSpecies;
+    const scientificName = reversedCommonName ? suppliedSpecies : suppliedScientificName;
+    const aliases = [species, scientificName];
+    if (reversedCommonName) aliases.push(suppliedScientificName);
+    return {
+      id: String(row["Factor ID"] || "").trim(),
+      species,
+      scientificName: scientificName || null,
+      aliases: [...new Set(aliases.filter(Boolean))],
+      originNativeSpecies: String(row["Origin status (India)"] || "").trim() || "Unclassified",
+      nativeStatus: String(row["Origin status (India)"] || "").trim() || "Unclassified",
+      lifetimeTonnes: numericValue(row["Lifetime (20 yr)"].match(/[\d.]+/)?.[0]),
+      annualKg: numericValue(row["Annual value"].match(/[\d.]+/)?.[0]),
+      source: String(row["Source / basis"] || "").trim() || FACTOR_SOURCE,
+      confidence: /high confidence/i.test(row["Source / basis"] || "")
+        ? "High"
+        : /medium confidence/i.test(row["Source / basis"] || "")
+          ? "Medium"
+          : "Low",
+    };
+  });
 const FALLBACK = {
   id: "GLOBAL-TREE-FALLBACK-V1",
   species: "Global fallback",
   scientificName: null,
   aliases: [],
-  nativeStatus: "Any unknown species",
+  originNativeSpecies: "Unclassified",
+  nativeStatus: "Unclassified",
   lifetimeTonnes: 0.3,
   annualKg: 15,
   confidence: "Low",
+  source: FACTOR_SOURCE,
 };
 const TERMINAL_STAGES = new Set(["dead", "missing", "harvested", "removed"]);
 const round = (value, digits = 6) => Number(value.toFixed(digits));
@@ -107,8 +142,10 @@ function makeSummary(projectId, records, calculatedAt) {
       factorVersion: FACTOR_LIBRARY_VERSION,
       lifetimeFactorTco2ePerSurvivingTree: factor.lifetimeTonnes,
       annualizedKgCo2ePerSurvivingTreePerYear: factor.annualKg,
+      originNativeSpecies: factor.originNativeSpecies,
+      originStatusIndia: factor.originNativeSpecies,
       confidence: factor.confidence,
-      source: FACTOR_SOURCE,
+      source: factor.source || FACTOR_SOURCE,
       plantedCount,
       verifiedSurvivingCount: validSurvival ? surviving : null,
       assumedSurvivingCount: eligible ? assumedSurviving : null,
@@ -129,10 +166,12 @@ function makeSummary(projectId, records, calculatedAt) {
         species: record.species || "Unknown species",
         factorSpecies: factor.species,
         scientificName: factor.scientificName,
-        nativeStatus: factor.nativeStatus,
+        nativeStatus: factor.originNativeSpecies,
+        originNativeSpecies: factor.originNativeSpecies,
+        originStatusIndia: factor.originNativeSpecies,
         factorId: factor.id,
         factorVersion: FACTOR_LIBRARY_VERSION,
-        source: FACTOR_SOURCE,
+        source: factor.source || FACTOR_SOURCE,
         confidence: factor.confidence,
         lifetimeTonnesPerSurvivingTree: factor.lifetimeTonnes,
         annualizedKgPerSurvivingTreePerYear: factor.annualKg,
@@ -378,9 +417,9 @@ function createPiaTreeCarbonImpact({ db, now = () => new Date() }) {
 
 module.exports = {
   FACTOR_LIBRARY_VERSION,
+  FACTOR_SOURCE,
   CREDITING_PERIOD_YEARS,
   CREDITING_PERIOD_DAYS,
-  FACTOR_SOURCE,
   FACTORS,
   FALLBACK,
   factorFor,

@@ -13,7 +13,7 @@ const { requirePasswordIdentity } = require('../services/sustainability-accounts
 const { createPlantingMonitoring } = require('../services/planting-monitoring.service');
 const { createPlantingPhotoAssessor } = require('../services/planting-photo-assessment.service');
 const { createAccountDeletion } = require('../services/account-deletion.service');
-const { createPiaTreeCarbonImpact, FACTORS } = require('../services/pia-tree-carbon-impact.service');
+const { createPiaTreeCarbonImpact, FACTORS, FACTOR_LIBRARY_VERSION } = require('../services/pia-tree-carbon-impact.service');
 const { createInAppProjectNotifications } = require('../services/in-app-project-notifications.service');
 const { createTreeProjectActions } = require('../services/tree-project-actions.service');
 const { ASSURANCE_ROLES, PARTNER_TYPES, buildWaterBodyProject, queuePartnerNotifications, saveProjectRelations, selectedPartner } = require('../services/water-body-project');
@@ -559,7 +559,20 @@ function createPartnerAppRouter({ db = getFirestore(), auth = getPartnerAuth(),
     res.json({ partners });
   }));
   router.get('/tree-species', wrap(async (_req, res) => {
-    res.json({ species: FACTORS.map(({ id, species, scientificName }) => ({ id, name: species, scientificName })) });
+    res.set('Cache-Control', 'private, max-age=3600, stale-while-revalidate=86400');
+    res.json({
+      factorVersion: FACTOR_LIBRARY_VERSION,
+      species: FACTORS.map((factor) => ({
+        id: factor.id,
+        name: factor.species,
+        scientificName: factor.scientificName,
+        originNativeSpecies: factor.originNativeSpecies,
+        originStatusIndia: factor.originNativeSpecies,
+        lifetimeTco2ePerTree: factor.lifetimeTonnes,
+        annualizedKgCo2ePerTreePerYear: factor.annualKg,
+        confidence: factor.confidence,
+      })),
+    });
   }));
   router.post('/projects', wrap(async (req, res) => {
     const c = req.context;
@@ -1039,13 +1052,17 @@ function createPartnerAppRouter({ db = getFirestore(), auth = getPartnerAuth(),
           project,
           snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })),
         ));
-    const [events, trees, outcomes, partners, impact, activity] = await Promise.all([
+    const [events, trees, outcomes, partners, impact, activity, projectAudit, plantingAudit] = await Promise.all([
       isWaterBody ? Promise.resolve({ docs: [] }) : ref.collection('events').limit(500).get(),
       treesPromise,
       ref.collection('outcomes').limit(100).get(),
       ref.collection('partners').limit(100).get(),
       impactPromise,
       ref.collection('activity').orderBy('createdAt', 'desc').limit(100).get(),
+      ref.collection('auditLog').limit(100).get(),
+      isWaterBody
+        ? Promise.resolve({ docs: [] })
+        : db.collection('partnerPlantingAudit').where('projectId', '==', ref.id).limit(100).get(),
     ]);
     const backfilledTreeCodes = isWaterBody ? {} : await ensureTreeCodes(ref, project, trees.docs);
     const records = await Promise.all(trees.docs.map(async doc => {
@@ -1128,7 +1145,18 @@ function createPartnerAppRouter({ db = getFirestore(), auth = getPartnerAuth(),
       projectPartners: partners.docs.map(serialise),
       carbonImpact: impact?.summary || null,
     };
-    res.json({ project: projectResponse, events: sortLatest(events.docs.map(serialise)), trees: sortLatest(records), activity: activity.docs.map(serialise) });
+    const reportActivity = [
+      ...activity.docs.map(serialise),
+      ...projectAudit.docs.map(doc => {
+        const item = serialise(doc);
+        return { ...item, type: item.eventType || item.type || 'project_updated', actorName: item.actorName || null };
+      }),
+      ...plantingAudit.docs.map(doc => {
+        const item = serialise(doc);
+        return { ...item, type: item.action || item.type || 'planting_review', detail: item.detail || item.target || '', actorName: item.actorName || null };
+      }),
+    ];
+    res.json({ project: projectResponse, events: sortLatest(events.docs.map(serialise)), trees: sortLatest(records), activity: sortLatest(reportActivity).slice(0, 200) });
   }));
   // Tree planting-site actions and evidence use a separate namespace from
   // water-body outcomes and planting records. All files remain in the private
@@ -1147,7 +1175,15 @@ function createPartnerAppRouter({ db = getFirestore(), auth = getPartnerAuth(),
   router.patch('/projects/:id/tree-actions/:actionId', wrap(async (req, res) => {
     const { ref, project } = await loadProject(req, true);
     if (project.scope !== 'plant_trees') fail(400, 'Site actions belong to Plant Trees projects.');
-    res.json({ action: await treeProjectActions.update(ref, req.params.actionId, req.body || {}, req.context.uid) });
+    res.json({
+      action: await treeProjectActions.update(
+        ref,
+        req.params.actionId,
+        req.body || {},
+        req.context.uid,
+        Array.isArray(project.outcomes) ? project.outcomes : [],
+      ),
+    });
   }));
   router.post('/projects/:id/tree-actions/:actionId/evidence', async (req, res, next) => {
     try {

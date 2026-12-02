@@ -20,22 +20,11 @@ Results are calculated per planting and species, then summed for project and org
 
 ## Factor library
 
-Factors below are conservative, low-confidence MVP planning values provided by the product owner. Annualised values are lifetime tonnes × 1,000 ÷ 20.
+The versioned source dataset is [`src/data/pia-tree-carbon-factors.csv`](../src/data/pia-tree-carbon-factors.csv), supplied as `TreePlantingCO2e_IamPuviyanOrg_PIA.csv`. It contains 35 named tree species plus the generic fallback row. Lifetime and annual values are parsed from the source's labelled units; each factor retains its source/basis and confidence notes.
 
-| Common name | Scientific name | Lifetime tCO2e per surviving tree | Annualised kgCO2e/tree/year | Factor ID |
-| --- | --- | ---: | ---: | --- |
-| Teak | *Tectona grandis* | 0.50 | 25 | `TEC-GRANDIS-V1` |
-| Neem | *Azadirachta indica* | 0.35 | 17.5 | `AZA-INDICA-V1` |
-| Mango | *Mangifera indica* | 0.40 | 20 | `MAN-INDICA-V1` |
-| Jamun | *Syzygium cumini* | 0.35 | 17.5 | `SYZ-CUMINI-V1` |
-| Peepal | *Ficus religiosa* | 0.60 | 30 | `FIC-RELIGIOSA-V1` |
-| Banyan | *Ficus benghalensis* | 0.80 | 40 | `FIC-BENGHALENSIS-V1` |
-| Arjun | *Terminalia arjuna* | 0.40 | 20 | `TER-ARJUNA-V1` |
-| Karanj | *Pongamia pinnata* | 0.40 | 20 | `PON-PINNATA-V1` |
-| Shisham | *Dalbergia sissoo* | 0.45 | 22.5 | `DAL-SISSOO-V1` |
-| Global fallback | Unknown species | 0.30 | 15 | `GLOBAL-TREE-FALLBACK-V1` |
+Each factor response includes `originNativeSpecies` (also exposed as the compatibility alias `originStatusIndia`) with the source classification such as `Native`, `Naturalised`, or `Introduced`. The legacy `nativeStatus` summary property is retained with the same classification so existing report consumers continue to work. The factor library version is `PIA-TREE-CARBON-FACTORS-V2`; changing this version forces cached project summaries to recalculate and keeps older snapshots immutable.
 
-Each factor release is immutable and identified by `PIA-TREE-CARBON-FACTORS-V1`. A later factor update must use a new version and factor IDs; saved snapshots retain their original inputs, factor version/source, outputs, and timestamp.
+The CSV row for *Melia dubia* had “Malabar neem” in its scientific-name column. The service normalizes this one reversed row to common name `Malabar neem`, scientific name `Melia dubia`, and keeps both strings searchable. Kew Plants of the World Online accepts *Melia dubia* as the species name: https://powo.science.kew.org/taxon/578966-1.
 
 ## Survival verification
 
@@ -44,8 +33,11 @@ Growth evidence can include `survivingCount` as a non-negative whole number. It 
 ## API and persistence
 
 - `GET /partner-app/projects/:id` includes `project.carbonImpact` and a `carbonImpact` result on each returned tree record.
+- `GET /partner-app/tree-species` returns the versioned species catalog, factor values, and origin classification.
 - `GET /partner-app/projects/carbon-impact/organisation?orgId=...` returns organisation totals, species breakdowns, and project summaries. Access is scoped by membership/collaboration and department.
 - Project snapshots are stored in `partnerProjects/{projectId}/piaTreeCarbonImpactCalculations/{calculationId}` and the current summary is cached on the project document.
 - Organisation snapshots are stored in `organizations/{orgId}/piaTreeCarbonImpactCalculations/{calculationId}`.
+
+The service's factor source is the checked-in CSV bundled with the API, not a separately managed Firestore factor collection. Recalculated project and organisation summaries/snapshots persist the factor version and per-species origin classification.
 
 The app labels all values as estimates and shows the disclaimer: “Modelled estimate only. Not a verified carbon credit, measured carbon stock, or claim of permanent carbon removal.” Plantings without verified survival remain visible as pending, not as zero impact.

@@ -37,7 +37,15 @@ function createTreeProjectActions({ db, getBucket }) {
         const [url] = await getBucket().file(storagePath).getSignedUrl({ action: 'read', expires: Date.now() + 15 * 60 * 1000 });
         return { id: doc.id, ...item, url };
       }));
-      return { id, name, status: current.status || 'not_started', evidence };
+      return {
+        id,
+        name,
+        status: current.status || 'not_started',
+        startDate: current.startDate || null,
+        endDate: current.endDate || null,
+        outcomeIds: Array.isArray(current.outcomeIds) ? current.outcomeIds : [],
+        evidence,
+      };
     }));
     return { actions };
   }
@@ -85,24 +93,88 @@ function createTreeProjectActions({ db, getBucket }) {
     throw error;
   }
 
-  async function update(projectRef, actionId, body, uid) {
+  async function update(projectRef, actionId, body, uid, allowedOutcomeIds = []) {
     const name = await actionName(projectRef, actionId);
-    const status = body.status;
+    const currentRef = projectRef.collection('treeSiteActions').doc(actionId);
+    const currentSnapshot = await currentRef.get();
+    const current = currentSnapshot.exists ? currentSnapshot.data() : {};
+    const hasStatus = Object.hasOwn(body, 'status');
+    const status = hasStatus ? body.status : (current.status || 'not_started');
     if (!['not_started', 'in_progress', 'completed'].includes(status)) {
       const error = new Error('Choose Not started, In progress or Completed.');
       error.status = 400;
       throw error;
     }
-    const ref = projectRef.collection('treeSiteActions').doc(actionId);
+    const dateOnly = (value, label) => {
+      if (value == null || value === '') return null;
+      if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+        const error = new Error(`${label} must be a valid calendar date.`);
+        error.status = 400;
+        throw error;
+      }
+      const parsed = new Date(`${value}T00:00:00.000Z`);
+      if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== value) {
+        const error = new Error(`${label} must be a valid calendar date.`);
+        error.status = 400;
+        throw error;
+      }
+      return value;
+    };
+    const startDate = Object.hasOwn(body, 'startDate')
+      ? dateOnly(body.startDate, 'Start date')
+      : (current.startDate || null);
+    const endDate = Object.hasOwn(body, 'endDate')
+      ? dateOnly(body.endDate, 'End date')
+      : (current.endDate || null);
+    if (startDate && endDate && endDate < startDate) {
+      const error = new Error('End date must be on or after the start date.');
+      error.status = 400;
+      throw error;
+    }
+    let outcomeIds = Array.isArray(current.outcomeIds) ? current.outcomeIds : [];
+    if (Object.hasOwn(body, 'outcomeIds')) {
+      if (!Array.isArray(body.outcomeIds) || body.outcomeIds.length > 20 ||
+          body.outcomeIds.some(id => typeof id !== 'string' || !allowedOutcomeIds.includes(id))) {
+        const error = new Error('Choose outcomes selected for this project.');
+        error.status = 400;
+        throw error;
+      }
+      outcomeIds = [...new Set(body.outcomeIds)];
+    }
+    const ref = currentRef;
     const now = new Date().toISOString();
+    const changed = hasStatus || Object.hasOwn(body, 'startDate') ||
+      Object.hasOwn(body, 'endDate') || Object.hasOwn(body, 'outcomeIds');
+    if (!changed) {
+      const error = new Error('Update the status, dates or linked outcomes.');
+      error.status = 400;
+      throw error;
+    }
+    const update = {
+      name,
+      status,
+      startDate,
+      endDate,
+      outcomeIds,
+      updatedAt: now,
+      updatedByUid: uid,
+    };
     await db.runTransaction(async tx => {
-      tx.set(ref, { name, status, updatedAt: now, updatedByUid: uid }, { merge: true });
+      tx.set(ref, update, { merge: true });
       tx.create(projectRef.collection('activity').doc(), {
-        type: 'tree_site_action_status_updated', actionId, actionName: name,
-        status, createdByUid: uid, createdAt: now,
+        type: hasStatus ? 'tree_site_action_updated' : 'tree_site_action_details_updated',
+        actionId,
+        actionName: name,
+        ...(hasStatus ? { status } : {}),
+        ...(Object.hasOwn(body, 'startDate') || Object.hasOwn(body, 'endDate')
+          ? { startDate, endDate }
+          : {}),
+        ...(Object.hasOwn(body, 'outcomeIds') ? { outcomeIds } : {}),
+        createdByUid: uid,
+        createdAt: now,
       });
     });
-    return { id: actionId, name, status, updatedAt: now };
+    return { id: actionId, ...update };
   }
 
   async function addEvidence(projectRef, orgId, actionId, uid, file, body) {
