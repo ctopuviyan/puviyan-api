@@ -1,4 +1,4 @@
-const { getAuth, getPartnerAuth, getFirestore } = require('../config/firebase.config');
+const { getAuth, getPartnerAuth, getPartnerFirestore } = require('../config/firebase.config');
 const { requirePasswordIdentity } = require('../services/sustainability-accounts.service');
 const { ERROR_CODES, HTTP_STATUS } = require('../config/constants');
 
@@ -30,7 +30,7 @@ async function verifyFirebaseToken(req, res, next) {
     }
     
     if (partnerIdentity) {
-      const member = await getFirestore().collection('partnerUsers').doc(decodedToken.uid).get();
+      const member = await getPartnerFirestore().collection('partnerUsers').doc(decodedToken.uid).get();
       if (member.data()?.membershipVersion === 2) {
         if (member.data().status !== 'active') return res.status(403).json({message:'Your sustainability membership is inactive.'});
         await requirePasswordIdentity(getPartnerAuth(), {uid:decodedToken.uid,email:decodedToken.email,signInProvider:decodedToken.firebase?.sign_in_provider});

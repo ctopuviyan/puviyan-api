@@ -1,5 +1,5 @@
 const admin = require('firebase-admin');
-const { getFirestore } = require('../config/firebase.config');
+const { getFirestore, getPartnerFirestore } = require('../config/firebase.config');
 const { ERROR_CODES, HTTP_STATUS } = require('../config/constants');
 const { ApiError } = require('../middleware/error.middleware');
 const crypto = require('crypto');
@@ -85,8 +85,9 @@ function validateEventData(data) {
 
 async function getPartnerMe({ partnerUid }) {
   const db = getFirestore();
+  const partnerDb = getPartnerFirestore();
 
-  const partnerUserDoc = await db.collection('partnerUsers').doc(partnerUid).get();
+  const partnerUserDoc = await partnerDb.collection('partnerUsers').doc(partnerUid).get();
   if (!partnerUserDoc.exists) {
     throw new ApiError(HTTP_STATUS.FORBIDDEN, ERROR_CODES.AUTH_FORBIDDEN, 'User is not onboarded as a partner user');
   }
@@ -141,8 +142,9 @@ async function getPartnerMe({ partnerUid }) {
 
 async function getPartnerOrgContext(partnerUid) {
   const db = getFirestore();
+  const partnerDb = getPartnerFirestore();
 
-  const partnerUserDoc = await db.collection('partnerUsers').doc(partnerUid).get();
+  const partnerUserDoc = await partnerDb.collection('partnerUsers').doc(partnerUid).get();
   if (!partnerUserDoc.exists) {
     throw new ApiError(HTTP_STATUS.FORBIDDEN, ERROR_CODES.AUTH_FORBIDDEN, 'User is not onboarded as a partner user');
   }
@@ -840,9 +842,10 @@ async function rejectOrgLinkRequest(adminUid, partnerUid, requestId, rejectionRe
  */
 async function getDashboardMetrics(partnerUid) {
   const db = getFirestore();
+  const partnerDb = getPartnerFirestore();
   
   // Get partner's data
-  const partnerDoc = await db.collection('partnerUsers').doc(partnerUid).get();
+  const partnerDoc = await partnerDb.collection('partnerUsers').doc(partnerUid).get();
   if (!partnerDoc.exists) {
     throw new Error('Partner not found');
   }

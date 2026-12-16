@@ -1,4 +1,4 @@
-const { getFirestore } = require('../config/firebase.config');
+const { getPartnerFirestore } = require('../config/firebase.config');
 const { ERROR_CODES, HTTP_STATUS } = require('../config/constants');
 const { ApiError } = require('./error.middleware');
 
@@ -19,7 +19,7 @@ function requireRole(allowedRoles) {
         throw new ApiError(HTTP_STATUS.UNAUTHORIZED, ERROR_CODES.AUTH_UNAUTHORIZED, 'Authentication required');
       }
 
-      const db = getFirestore();
+      const db = getPartnerFirestore();
       const partnerUserDoc = await db.collection('partnerUsers').doc(uid).get();
       
       if (!partnerUserDoc.exists) {
@@ -82,7 +82,7 @@ function requireOrgAccess(orgIdParam = 'orgId') {
         throw new ApiError(HTTP_STATUS.UNAUTHORIZED, ERROR_CODES.AUTH_UNAUTHORIZED, 'Authentication required');
       }
 
-      const db = getFirestore();
+      const db = getPartnerFirestore();
       const partnerUserDoc = await db.collection('partnerUsers').doc(uid).get();
       
       if (!partnerUserDoc.exists) {
