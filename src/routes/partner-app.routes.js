@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const sharp = require('sharp');
 const { fail, contextFor, assertOrg, text, validDate, projectBoundary, assertProjectBoundary, treeMetadata, imageType } = require('../services/partner-project-policy');
 
-const { getFirestore, getPartnerAuth } = require('../config/firebase.config');
+const { getPartnerFirestore, getPartnerAuth } = require('../config/firebase.config');
 const { apiLimiter, partnerAppLimiter } = require('../middleware/rateLimit.middleware');
 const { getPartnerTreeBucket } = require('../services/partner-tree-storage.service');
 const { createPartnerManagement } = require('../services/partner-management.service');
@@ -21,10 +21,10 @@ const waterOutcomeMasters = require('../services/water-body-outcomes');
 const { geohashForLocation } = require('geofire-common');
 
 // Reuse the shared API's initialized Firebase apps; dependencies remain injectable for tests.
-function createPartnerAppRouter({ db = getFirestore(), auth = getPartnerAuth(),
+function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, auth = getPartnerAuth(),
   getBucket = getPartnerTreeBucket, logger = console, managementOptions = {}, sustainabilityOptions = {}, monitoringOptions = {}, vegetationOptions = {} } = {}) {
   const router = express.Router();
-  router.use('/v2', apiLimiter, createSustainabilityRouter({db,auth,options:sustainabilityOptions, getBucket, logger}));
+  router.use('/v2', apiLimiter, createSustainabilityRouter({db,consumerDb,auth,options:sustainabilityOptions, getBucket, logger}));
   const wrap = fn => (req, res, next) => Promise.resolve(fn(req, res)).catch(next);
   const projects = db.collection('partnerProjects');
   const management = createPartnerManagement({ db, auth, ...managementOptions });

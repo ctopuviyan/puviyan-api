@@ -480,6 +480,10 @@ test("real API entry point mounts the new router with its existing Firebase inst
       assert.equal(dataInitialised, true);
       return db;
     },
+    getPartnerFirestore() {
+      assert.equal(partnerInitialised, true);
+      return db;
+    },
     getPartnerAuth() {
       assert.equal(partnerInitialised, true);
       return {

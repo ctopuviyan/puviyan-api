@@ -2,10 +2,18 @@ const crypto = require('node:crypto');
 const { fail, text } = require('./partner-project-policy');
 const ACTION_OWNER = 'sustainability_action_owner';
 const SERVICE_PROVIDER = 'sustainability_service_provider';
-const INVITED_ROLES = ['org_admin', 'org_analyst'];
+const INVITED_ROLES = ['org_admin', 'org_member', 'org_analyst'];
+const ADMIN_TEAM_ROLES = ['org_owner', ...INVITED_ROLES];
 const OWNER_INVITABLE_ROLES = [...INVITED_ROLES, ACTION_OWNER];
 const OWNER_ROLES = [ACTION_OWNER, SERVICE_PROVIDER];
 const PROVIDER_SERVICES = ['NGO services', 'ESG services', 'Environmental services'];
+const DEFAULT_BLOCKED_SIGNUP_DOMAINS = [
+  'gmail.com', 'googlemail.com', 'yahoo.com', 'yahoo.co.in', 'yahoo.in', 'ymail.com',
+  'rediffmail.com', 'rediff.com', 'hotmail.com', 'hotmail.co.in', 'outlook.com',
+  'outlook.in', 'live.com', 'live.in', 'msn.com', 'icloud.com', 'me.com', 'mac.com',
+  'aol.com', 'proton.me', 'protonmail.com', 'pm.me', 'zohomail.com', 'zohomail.in',
+  'gmx.com', 'mail.com', 'yandex.com', 'tuta.com', 'tutanota.com',
+];
 const hasAccountType = (org, type) => org?.accountType === type || org?.accountTypes?.includes(type) === true;
 const membershipV2 = (value) => value?.membershipVersion === 2;
 const hash = (value) => crypto.createHash('sha256').update(value).digest('hex');
@@ -102,6 +110,7 @@ async function requirePasswordIdentity(auth, identity) {
 }
 function createSustainabilityAccounts({
   db,
+  consumerDb = db,
   auth,
   getBucket,
   now = () => new Date(),
@@ -131,10 +140,10 @@ function createSustainabilityAccounts({
         });
         return url;
       } catch (_) {
-        return null;
+        // A runtime without signing permission may still have a public URL.
       }
     }
-    return data?.logoUrl || null;
+    return data?.logoUrl || data?.logo || data?.imageUrl || null;
   }
   function audit(tx, uid, action, orgId, target, data = {}) {
     tx.create(db.collection('partnerUserAudit').doc(), {
@@ -146,8 +155,35 @@ function createSustainabilityAccounts({
       createdAt: time(),
     });
   }
-  const otpPurpose = (invitationId) => invitationId ? `invitation:${invitationId}` : 'registration';
+  const otpPurpose = (invitationId, purpose = 'registration') =>
+    invitationId ? `invitation:${invitationId}` : purpose;
   const otpRef = (address, purpose) => emailOtps.doc(hash(`${address}:${purpose}`));
+  async function requireAllowedSignupEmail(address) {
+    const domain = address.split('@').pop();
+    const policySnapshot = await db.collection('partnerAppConfig').doc('signupEmailPolicy').get();
+    const policy = policySnapshot.exists ? policySnapshot.data() : {};
+    const domainList = (value) => Array.isArray(value)
+      ? value.map((item) => String(item).trim().toLowerCase()).filter(Boolean)
+      : [];
+    const matches = (list) => list.some((item) => domain === item || domain.endsWith(`.${item}`));
+    const allowed = domainList(policy.allowedDomains);
+    if (matches(allowed) || domain === 'gov.in' || domain.endsWith('.gov.in') ||
+        domain === 'nic.in' || domain.endsWith('.nic.in')) return;
+
+    const blocked = new Set([
+      ...DEFAULT_BLOCKED_SIGNUP_DOMAINS,
+      ...domainList(policy.blockedDomains),
+      ...domainList(policy.disposableDomains),
+    ]);
+    if (!matches([...blocked])) return;
+
+    const requests = await db.collection('signupRequests')
+      .where('email', '==', address)
+      .limit(20)
+      .get();
+    if (requests.docs.some((doc) => doc.data()?.status === 'approved')) return;
+    fail(400, 'Use your work email. If your organization does not have one, submit a Get started request.');
+  }
   const otpDigest = (ref, code) => hash(`${process.env.ORG_INVITE_CODE_SALT || process.env.JWT_SECRET || 'local-email-otp'}:${ref.id}:${code}`);
   async function consumeEmailVerification(tx, address, token, invitationId = null) {
     if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{40,}$/.test(token))
@@ -185,6 +221,12 @@ function createSustainabilityAccounts({
       );
     }
     return { doc, user, org, orgId: org.id };
+  }
+  async function teamAccess(tx, who) {
+    const c = await access(tx, who);
+    const owner = c.org.data().ownerUids?.includes(who.uid) && c.user.role === c.org.data().accountType;
+    if (!owner && c.user.role !== 'org_admin') fail(403, 'Only an owner or admin can manage the team.');
+    return { ...c, isOwner: !!owner };
   }
   function url(token) {
     let base;
@@ -253,7 +295,9 @@ function createSustainabilityAccounts({
       Date.parse(data.expiresAt) <= now().getTime()
     )
       fail(409, 'The invitation is expired, revoked or already used.');
-    if (!OWNER_INVITABLE_ROLES.includes(data.role))
+    if (!OWNER_INVITABLE_ROLES.includes(data.role) &&
+        !(data.adminManaged === true && data.role === 'org_owner') &&
+        !(data.initialOwner === true && data.role === SERVICE_PROVIDER))
       fail(403, 'This invitation cannot grant that role.');
   }
   async function linkIn(tx, ref, token) {
@@ -263,6 +307,27 @@ function createSustainabilityAccounts({
       fail(404, 'Invalid invitation.');
     checkLink(data);
     const org = await tx.get(orgs.doc(identifier(data.orgId)));
+    if (data.adminManaged === true) {
+      const issuer = await tx.get(users.doc(identifier(data.createdBy)));
+      const actor = issuer.data();
+      if (!org.exists || !membershipV2(org.data()) || org.data().status !== 'active' ||
+          !issuer.exists || (actor.status && actor.status !== 'active') ||
+          ![...(Array.isArray(actor.roles) ? actor.roles : []), actor.role].includes('puviyan_admin') ||
+          (data.role === 'org_owner' && org.data().adminOwnerInvitationId !== ref.id))
+        fail(403, 'This team invitation is no longer authorized.');
+      return { data, org, doc };
+    }
+    if (data.initialOwner === true) {
+      const issuer = await tx.get(users.doc(identifier(data.createdBy)));
+      const actor = issuer.data();
+      if (!org.exists || !membershipV2(org.data()) || org.data().status !== 'active' ||
+          (org.data().ownerUids || []).length || org.data().initialOwnerInvitationId !== ref.id ||
+          data.role !== org.data().accountType || !issuer.exists ||
+          (actor.status && actor.status !== 'active') ||
+          ![...(Array.isArray(actor.roles) ? actor.roles : []), actor.role].includes('puviyan_admin'))
+        fail(403, 'This initial owner invitation is no longer authorized.');
+      return { data, org, doc };
+    }
     const issuer = await membershipDoc(tx, identifier(data.createdBy));
     if (
       !org.exists ||
@@ -272,9 +337,9 @@ function createSustainabilityAccounts({
       !issuer.exists ||
       !membershipV2(issuer.data()) ||
       issuer.data().status !== 'active' ||
-      issuer.data().role !== org.data().accountType ||
       issuer.data().orgId !== org.id ||
-      !org.data().ownerUids?.includes(issuer.id)
+      !((issuer.data().role === org.data().accountType && org.data().ownerUids?.includes(issuer.id)) ||
+        (issuer.data().role === 'org_admin' && ['org_member', 'org_analyst'].includes(data.role)))
     )
       fail(403, 'An active action owner must renew this invitation.');
     return { data, org, doc };
@@ -289,10 +354,296 @@ function createSustainabilityAccounts({
     if (!found.docs.length) fail(404, 'Invalid invitation.');
     return found.docs[0].ref;
   }
+  async function requirePortalAdmin(who, tx = null) {
+    const ref = users.doc(who.uid);
+    const snapshot = tx ? await tx.get(ref) : await ref.get();
+    const data = snapshot.data();
+    if (!snapshot.exists || (data.status && data.status !== 'active') ||
+        ![...(Array.isArray(data.roles) ? data.roles : []), data.role].includes('puviyan_admin'))
+      fail(403, 'Puviyan administrator access is required.');
+  }
+  function adminLogo(value) {
+    if (value == null || value === '') return null;
+    let parsed;
+    try { parsed = new URL(value); } catch (_) { fail(400, 'Use a valid HTTPS logo URL.'); }
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || value.length > 2048)
+      fail(400, 'Use a valid HTTPS logo URL.');
+    return value;
+  }
+  function adminDate(value) {
+    return value?.toDate?.()?.toISOString() || (value instanceof Date ? value.toISOString() : value || null);
+  }
+  async function adminView(doc, kind) {
+    const d = doc.data();
+    return {
+      id: doc.id, kind, name: d.name || doc.id,
+      logoUrl: kind === 'sustainability' ? await resolvedOrganisationLogo(d) : d.logoUrl || null,
+      status: d.status || 'active', createdAt: adminDate(d.createdAt),
+      updatedAt: adminDate(d.updatedAt),
+      accountTypes: [...new Set([...(Array.isArray(d.accountTypes) ? d.accountTypes : []), d.accountType].filter(v => typeof v === 'string' && v))],
+      lineOfBusiness: d.lineOfBusiness || null,
+      serviceTypes: d.serviceTypes || (d.serviceType ? [d.serviceType] : []),
+      ownerPending: kind === 'sustainability' && !(d.ownerUids || []).length,
+    };
+  }
+  function adminTypes(body) {
+    const types = Array.isArray(body.accountTypes) ? [...new Set(body.accountTypes)] : [];
+    if (!types.length || types.some(t => !OWNER_ROLES.includes(t)))
+      fail(400, 'Select action owner, service provider or both.');
+    const services = Array.isArray(body.serviceTypes) ? [...new Set(body.serviceTypes)] : [];
+    if (types.includes(SERVICE_PROVIDER) && (!services.length || services.some(t => !PROVIDER_SERVICES.includes(t))))
+      fail(400, 'Choose at least one supported service category.');
+    if (!types.includes(SERVICE_PROVIDER) && services.length) fail(400, 'Service categories require a service provider.');
+    return { accountTypes: types, accountType: types.includes(ACTION_OWNER) ? ACTION_OWNER : SERVICE_PROVIDER,
+      lineOfBusiness: types.includes(ACTION_OWNER) ? text(body.lineOfBusiness, 'Line of business', 150) : null,
+      serviceTypes: services, serviceType: services[0] || null };
+  }
   return {
-    async sendEmailVerificationCode(body) {
-      fields(body, ['email', 'invitationToken']);
+    async adminOrganisations(identity) {
+      const who = await session(identity);
+      await requirePortalAdmin(who);
+      const [partner, consumer, legacyMembers, scopedMembers] = await Promise.all([
+        orgs.get(), consumerDb.collection('organizations').get(),
+        users.get(), v2Users.get(),
+      ]);
+      const membersByUid = new Map([...legacyMembers.docs, ...scopedMembers.docs].map(d => [d.id, d.data()]));
+      const summaries = new Map();
+      for (const user of membersByUid.values()) {
+        if (!user.orgId) continue;
+        const summary = summaries.get(user.orgId) || { memberCount: 0, memberRoles: new Set() };
+        if (!user.status || user.status === 'active') {
+          summary.memberCount++;
+          for (const role of [...(Array.isArray(user.roles) ? user.roles : []), user.role])
+            if (typeof role === 'string' && role) summary.memberRoles.add(role);
+        }
+        summaries.set(user.orgId, summary);
+      }
+      const rewards = new Map(consumer.docs.filter(d => !membershipV2(d.data())).map(d => [d.id, d]));
+      const sustainability = [];
+      for (const doc of partner.docs) {
+        if (membershipV2(doc.data())) sustainability.push(doc);
+        else if (!rewards.has(doc.id)) rewards.set(doc.id, doc);
+      }
+      const organisations = await Promise.all([
+        ...[...rewards.values()].map(d => adminView(d, 'rewards')),
+        ...sustainability.map(d => adminView(d, 'sustainability')),
+      ]);
+      for (const org of organisations) {
+        const summary = summaries.get(org.id);
+        org.memberCount = summary?.memberCount || 0;
+        org.memberRoles = [...(summary?.memberRoles || [])].sort();
+      }
+      organisations.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+      return { organisations };
+    },
+    async adminDashboard(identity) {
+      const { organisations } = await this.adminOrganisations(identity);
+      const active = organisations.filter(o => String(o.status).trim().toLowerCase() === 'active');
+      const rewardOrgs = active.filter(o => o.kind === 'rewards');
+      const [publicRewards, details] = await Promise.all([
+        consumerDb.collection('rewards').where('orgId', '==', null).get(),
+        Promise.all(rewardOrgs.map(async org => {
+          const [rewards, redemptions] = await Promise.all([
+            consumerDb.collection('rewards').where('orgId', '==', org.id).get(),
+            consumerDb.collection('redemptions').where('orgId', '==', org.id).get(),
+          ]);
+          const count = (snapshot, status) => snapshot.docs.filter(d => d.data().status === status).length;
+          return [org.id, {
+            rewards: { total: rewards.docs.length, active: count(rewards, 'active') },
+            redemptions: { total: redemptions.docs.length, redeemed: count(redemptions, 'redeemed'), reserved: count(redemptions, 'reserved') },
+          }];
+        })),
+      ]);
+      const byId = new Map(details);
+      return {
+        organisations: active.map(org => ({ ...org, ...(org.kind === 'rewards' ? byId.get(org.id) : {}) })),
+        publicRewards: { total: publicRewards.docs.length, active: publicRewards.docs.filter(d => d.data().status === 'active').length },
+      };
+    },
+    async adminTeam(identity, id) {
+      const who = await session(identity);
+      await requirePortalAdmin(who);
+      const org = await orgs.doc(identifier(id)).get();
+      if (!org.exists || !membershipV2(org.data())) fail(404, 'Sustainability organisation not found.');
+      const [a, b, pending] = await Promise.all([
+        users.where('orgId', '==', id).get(), v2Users.where('orgId', '==', id).get(),
+        invites.where('orgId', '==', id).get(),
+      ]);
+      const records = new Map([...a.docs, ...b.docs].filter(d => membershipV2(d.data())).map(d => [d.id, d]));
+      const owners = new Set(org.data().ownerUids || []);
+      return { organisation: { id, name: org.data().name },
+        invitations: pending.docs.filter(d => !d.data().used && !d.data().revoked && Date.parse(d.data().expiresAt) > now().getTime()).map(invitation),
+        members: [...records.values()].map(d => ({
+        ...member(d.id, d.data()), role: owners.has(d.id) ? 'org_owner' : d.data().role,
+        version: d.data().revision || 1,
+      })) };
+    },
+    async adminRevokeTeamInvitation(identity, id, invitationId) {
+      const who = await session(identity);
+      return db.runTransaction(async tx => {
+        await requirePortalAdmin(who, tx);
+        const ref = invites.doc(identifier(invitationId)), doc = await tx.get(ref);
+        const data = doc.data();
+        if (!doc.exists || data.orgId !== identifier(id) || data.adminManaged !== true)
+          fail(404, 'Invitation not found.');
+        if (data.used || data.revoked) fail(409, 'Invitation is no longer pending.');
+        const key = keys.doc(identifier(data.keyId)), reservation = await tx.get(key);
+        tx.update(ref, { revoked: true, updatedAt: time() });
+        if (reservation.exists && reservation.data().invitationId === ref.id) tx.update(key, { revoked: true });
+        audit(tx, who.uid, 'sustainability.team.invitation_revoked', id, ref.id);
+        return { success: true };
+      });
+    },
+    async adminUpdateTeamMember(identity, id, uid, body) {
+      const who = await session(identity);
+      fields(body, ['role', 'status', 'version']);
+      if (body.role !== undefined && !INVITED_ROLES.includes(body.role)) fail(400, 'Choose Admin, Member or Analyst.');
+      if (body.status !== undefined && !['active', 'inactive'].includes(body.status)) fail(400, 'Invalid status.');
+      if (!Number.isInteger(body.version) || (!body.role && !body.status)) fail(400, 'A version and change are required.');
+      return db.runTransaction(async tx => {
+        await requirePortalAdmin(who, tx);
+        const org = await tx.get(orgs.doc(identifier(id)));
+        const target = await membershipDoc(tx, identifier(uid));
+        const old = target.data();
+        if (!org.exists || !membershipV2(org.data()) || !target.exists || !membershipV2(old) || old.orgId !== id)
+          fail(404, 'Member not found in this organisation.');
+        if ((old.revision || 1) !== body.version) fail(409, 'Member changed. Refresh and try again.');
+        if ((org.data().ownerUids || []).includes(uid)) fail(409, 'Transfer ownership before changing the owner.');
+        const role = body.role || old.role;
+        const next = { role, roles: [role], status: body.status || old.status,
+          revision: (old.revision || 1) + 1, updatedAt: time(), updatedBy: who.uid };
+        tx.set(target.ref, next, { merge: true });
+        if (!target.ref.path.startsWith('partnerV2Users/')) tx.set(legacy(uid), next, { merge: true });
+        audit(tx, who.uid, 'sustainability.member.updated', id, uid, { before: { role: old.role, status: old.status }, after: next });
+        return { user: member(uid, { ...old, ...next }) };
+      });
+    },
+    async adminInviteTeam(identity, id, body) {
+      const who = await session(identity);
+      fields(body, ['email', 'role']);
       const address = email(body.email);
+      if (!ADMIN_TEAM_ROLES.includes(body.role)) fail(400, 'Choose Owner, Admin, Member or Analyst.');
+      const token = crypto.randomBytes(32).toString('base64url'), link = url(token), ref = invites.doc();
+      const result = await db.runTransaction(async tx => {
+        await requirePortalAdmin(who, tx);
+        const org = await tx.get(orgs.doc(identifier(id)));
+        if (!org.exists || !membershipV2(org.data()) || org.data().status !== 'active')
+          fail(404, 'Active sustainability organisation not found.');
+        const key = keys.doc(hash(`${id}:${address}`)), prior = await tx.get(key);
+        if (prior.exists && !prior.data().used && !prior.data().revoked && Date.parse(prior.data().expiresAt) > now().getTime())
+          fail(409, 'An invitation is already pending for this email.');
+        const stamp = time(), expiresAt = new Date(now().getTime() + 7 * 86400000).toISOString();
+        const data = { orgId: id, orgName: org.data().name, email: address, role: body.role,
+          adminManaged: true, createdBy: who.uid, createdAt: stamp, updatedAt: stamp, expiresAt,
+          tokenHash: hash(token), used: false, revoked: false, keyId: key.id };
+        tx.create(ref, data);
+        tx.set(key, { invitationId: ref.id, expiresAt, used: false, revoked: false });
+        if (body.role === 'org_owner') tx.update(org.ref, { adminOwnerInvitationId: ref.id });
+        audit(tx, who.uid, 'sustainability.team.invited', id, ref.id, { role: body.role });
+        return data;
+      });
+      return { id: ref.id, signupUrl: link, ...(await deliver(result, link)) };
+    },
+    async adminSaveOrganisation(identity, target, body) {
+      const who = await session(identity);
+      await requirePortalAdmin(who);
+      const kind = target?.kind || body?.kind;
+      if (!['rewards', 'sustainability'].includes(kind)) fail(400, 'Choose an organisation type.');
+      fields(body, target ? ['name', 'logoUrl', 'status'] :
+        ['kind', 'name', 'logoUrl', 'accountTypes', 'lineOfBusiness', 'serviceTypes']);
+      const name = text(body.name, 'Organisation name', 150);
+      const logoChange = Object.hasOwn(body, 'logoUrl');
+      const logoUrl = logoChange ? adminLogo(body.logoUrl) : null;
+      if (target && body.status != null && !['active', 'inactive'].includes(body.status))
+        fail(400, 'Choose active or inactive status.');
+      const store = kind === 'rewards' ? consumerDb : db;
+      let legacyPartner = null;
+      if (target && kind === 'rewards' &&
+          !(await consumerDb.collection('organizations').doc(identifier(target.id)).get()).exists && consumerDb !== db) {
+        const mirror = await db.collection('organizations').doc(identifier(target.id)).get();
+        if (mirror.exists && !membershipV2(mirror.data())) legacyPartner = mirror.data();
+      }
+      const collection = store.collection('organizations');
+      const slug = name.normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 24).replace(/-$/, '') || 'organisation';
+      const rewardsPrefix = name.replace(/[^a-z0-9]/gi, '').slice(0, 5).toUpperCase() || 'ORG';
+      const ref = target ? collection.doc(identifier(target.id)) : collection.doc(kind === 'rewards'
+        ? rewardsPrefix + crypto.randomInt(1000, 10000) : `${slug}-${crypto.randomBytes(3).toString('hex')}`);
+      const types = !target && kind === 'sustainability' ? adminTypes(body) : {};
+      const result = await store.runTransaction(async tx => {
+        if (store === db) await requirePortalAdmin(who, tx);
+        const old = await tx.get(ref);
+        if (!target && old.exists) fail(409, 'Organisation ID collision. Please retry.');
+        if (target && !old.exists && !legacyPartner) {
+          fail(404, 'Organisation not found in its source database.');
+        }
+        const previous = old.exists ? old.data() : legacyPartner;
+        if (target && (membershipV2(previous) !== (kind === 'sustainability')))
+          fail(409, 'Organisation type does not match this record.');
+        if (target && ['deleted', 'deleting'].includes(previous?.status))
+          fail(409, 'Deleted organisations cannot be edited.');
+        const stamp = time();
+        const changes = { name, ...(logoChange ? { logoUrl, ...(kind === 'sustainability' ? { logoStoragePath: null } : {}) } : {}),
+          ...(target && kind === 'sustainability' ? { revision: (previous.revision || 0) + 1 } : {}),
+          ...(target && body.status ? { status: body.status } : {}), updatedAt: stamp, updatedBy: who.uid };
+        const data = target ? { ...previous, ...changes } : {
+          ...changes, ...types, status: 'active', createdAt: stamp, createdBy: who.uid,
+          ...(kind === 'sustainability' ? { membershipVersion: 2, ownerUids: [], revision: 1 } : {}),
+        };
+        if (target) tx.set(ref, data); else tx.create(ref, data);
+        tx.create(store.collection('partnerOrganisationAdminAudit').doc(), {
+          actorUid: who.uid, organisationId: ref.id, kind, action: target ? 'updated' : 'created', createdAt: stamp,
+        });
+        return data;
+      });
+      return { organisation: await adminView({ id: ref.id, data: () => result }, kind) };
+    },
+    async adminSyncRewardsOrganisation(identity, id, body) {
+      const who = await session(identity);
+      fields(body, ['name', 'logoUrl', 'status']);
+      const name = text(body.name, 'Organisation name', 150), logoUrl = adminLogo(body.logoUrl);
+      if (!['active', 'inactive'].includes(body.status)) fail(400, 'Invalid organisation status.');
+      const ref = orgs.doc(identifier(id));
+      await db.runTransaction(async tx => {
+        await requirePortalAdmin(who, tx);
+        const old = await tx.get(ref);
+        if (old.exists && membershipV2(old.data())) fail(409, 'Organisation ID belongs to sustainability.');
+        tx.set(ref, { name, logoUrl, status: body.status, updatedAt: time(),
+          ...(old.exists ? {} : { createdAt: time(), createdBy: who.uid }) }, { merge: true });
+      });
+      return { success: true };
+    },
+    async adminInviteOwner(identity, id, body) {
+      const who = await session(identity);
+      fields(body, ['email']);
+      const address = email(body.email), orgRef = orgs.doc(identifier(id));
+      const token = crypto.randomBytes(32).toString('base64url'), link = url(token), ref = invites.doc();
+      const result = await db.runTransaction(async tx => {
+        await requirePortalAdmin(who, tx);
+        const org = await tx.get(orgRef), d = org.data();
+        if (!org.exists || !membershipV2(d) || d.status !== 'active' || (d.ownerUids || []).length ||
+            !OWNER_ROLES.includes(d.accountType)) fail(409, 'Choose an active sustainability organisation without an owner.');
+        const key = keys.doc(hash(`${id}:${address}`));
+        await tx.get(key);
+        const stamp = time(), expiresAt = new Date(now().getTime() + 7 * 86400000).toISOString();
+        const invitationData = { orgId: id, orgName: d.name, email: address, role: d.accountType,
+          initialOwner: true, createdBy: who.uid, createdAt: stamp, updatedAt: stamp, expiresAt,
+          tokenHash: hash(token), used: false, revoked: false, keyId: key.id };
+        tx.create(ref, invitationData);
+        tx.set(key, { invitationId: ref.id, expiresAt, used: false, revoked: false });
+        tx.update(orgRef, { initialOwnerInvitationId: ref.id, updatedAt: stamp, updatedBy: who.uid });
+        audit(tx, who.uid, 'sustainability.initial_owner.invited', id, ref.id);
+        return invitationData;
+      });
+      return { id: ref.id, signupUrl: link, ...(await deliver(result, link)) };
+    },
+    async sendEmailVerificationCode(body) {
+      fields(body, ['email', 'invitationToken', 'purpose']);
+      const address = email(body.email);
+      const requestedPurpose = body.purpose ?? 'registration';
+      if (!['registration', 'password_reset'].includes(requestedPurpose) ||
+          (body.invitationToken != null && requestedPurpose !== 'registration'))
+        fail(400, 'Unsupported email verification purpose.');
       let invitationId = null, orgName = null;
       if (body.invitationToken != null) {
         const ref = await findLink(body.invitationToken);
@@ -300,8 +651,10 @@ function createSustainabilityAccounts({
         if (result.data.email !== address) fail(403, 'Use the email address on this invitation.');
         invitationId = ref.id;
         orgName = result.org.data().name || null;
+      } else if (requestedPurpose === 'registration') {
+        await requireAllowedSignupEmail(address);
       }
-      const purpose = otpPurpose(invitationId), ref = otpRef(address, purpose), code = randomOtp(), stamp = now();
+      const purpose = otpPurpose(invitationId, requestedPurpose), ref = otpRef(address, purpose), code = randomOtp(), stamp = now();
       const codeHash = otpDigest(ref, code);
       await db.runTransaction(async (tx) => {
         const current = await tx.get(ref), old = current.data();
@@ -322,8 +675,12 @@ function createSustainabilityAccounts({
       return { sent: true, expiresInSeconds: 600, resendAfterSeconds: 60 };
     },
     async verifyEmailVerificationCode(body) {
-      fields(body, ['email', 'code', 'invitationToken']);
+      fields(body, ['email', 'code', 'invitationToken', 'purpose']);
       const address = email(body.email), code = body.code;
+      const requestedPurpose = body.purpose ?? 'registration';
+      if (!['registration', 'password_reset'].includes(requestedPurpose) ||
+          (body.invitationToken != null && requestedPurpose !== 'registration'))
+        fail(400, 'Unsupported email verification purpose.');
       if (typeof code !== 'string' || !/^\d{6}$/.test(code)) fail(400, 'Enter the six-digit code from your email.');
       let invitationId = null;
       if (body.invitationToken != null) {
@@ -332,10 +689,11 @@ function createSustainabilityAccounts({
         if (result.data.email !== address) fail(403, 'Use the email address on this invitation.');
         invitationId = ref.id;
       }
-      const ref = otpRef(address, otpPurpose(invitationId)), token = crypto.randomBytes(32).toString('base64url');
+      const purpose = otpPurpose(invitationId, requestedPurpose);
+      const ref = otpRef(address, purpose), token = crypto.randomBytes(32).toString('base64url');
       const outcome = await db.runTransaction(async (tx) => {
         const doc = await tx.get(ref), data = doc.data();
-        if (!doc.exists || data.email !== address || data.purpose !== otpPurpose(invitationId) || data.consumedAt || data.verified || Date.parse(data.expiresAt) <= now().getTime()) return { error: 'This verification code expired. Request a new code.' };
+        if (!doc.exists || data.email !== address || data.purpose !== purpose || data.consumedAt || data.verified || Date.parse(data.expiresAt) <= now().getTime()) return { error: 'This verification code expired. Request a new code.' };
         if ((data.attempts || 0) >= 5) return { error: 'Too many incorrect codes. Request a new code.' };
         if (data.codeHash !== otpDigest(ref, code)) {
           tx.update(ref, { attempts: (data.attempts || 0) + 1 });
@@ -359,6 +717,47 @@ function createSustainabilityAccounts({
         }
       }
       return { verified: true, verificationToken: token, emailAccountExists, passwordLoginAvailable, googleSignInOnly };
+    },
+    async resetPassword(body) {
+      fields(body, ['email', 'verificationToken', 'newPassword']);
+      const address = email(body.email);
+      const verificationToken = body.verificationToken;
+      const newPassword = body.newPassword;
+      if (typeof verificationToken !== 'string' || verificationToken.length < 32 || verificationToken.length > 128)
+        fail(400, 'Verify your email before resetting the password.');
+      if (typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 64 ||
+          !/[0-9]/.test(newPassword) || !/[^\p{L}\p{N}\s]/u.test(newPassword))
+        fail(400, 'Password must be 8–64 characters and include a number and symbol.');
+      const localPart = address.split('@')[0].split('+')[0].toLowerCase();
+      const localParts = localPart.split(/[._-]/).filter((part) => part.length >= 3);
+      const lowerPassword = newPassword.toLowerCase();
+      const commonPassword = /^(password|qwerty|welcome|admin)[@!#]?[0-9]{1,4}$/i.test(newPassword);
+      if (commonPassword || (localPart.length >= 2 && lowerPassword.includes(localPart)) ||
+          localParts.some((part) => lowerPassword.includes(part)))
+        fail(400, 'Choose a stronger password that does not contain your email name.');
+
+      let account;
+      try {
+        account = await auth.getUserByEmail(address);
+      } catch (_) {
+        fail(404, 'No account was found for this email.');
+      }
+      if (!(account.providerData || []).some((provider) => provider.providerId === 'password'))
+        fail(400, 'This account does not use email and password sign-in.');
+      const ref = otpRef(address, 'password_reset');
+      const tokenHash = hash(verificationToken);
+      const consumed = await db.runTransaction(async (tx) => {
+        const snapshot = await tx.get(ref), data = snapshot.data();
+        if (!snapshot.exists || data.email !== address || data.purpose !== 'password_reset' ||
+            !data.verified || data.consumedAt || data.verificationTokenHash !== tokenHash ||
+            Date.parse(data.expiresAt) <= now().getTime()) return false;
+        tx.update(ref, { consumedAt: time(), verificationTokenHash: null });
+        return true;
+      });
+      if (!consumed) fail(400, 'The password reset code expired. Request a new code.');
+      await auth.updateUser(account.uid, { password: newPassword });
+      await auth.revokeRefreshTokens(account.uid);
+      return { passwordReset: true };
     },
     async register(identity, body) {
       const who = await session(identity);
@@ -508,8 +907,8 @@ function createSustainabilityAccounts({
           user: member(who.uid, c.user),
           orgId: c.orgId,
           orgData: c.org.data(),
-          canManageMembers: OWNER_ROLES.includes(c.org.data().accountType) &&
-            c.user.role === c.org.data().accountType && c.org.data().ownerUids.includes(who.uid),
+          canManageMembers: c.user.role === 'org_admin' || (OWNER_ROLES.includes(c.org.data().accountType) &&
+            c.user.role === c.org.data().accountType && c.org.data().ownerUids.includes(who.uid)),
         };
       });
       return {
@@ -608,7 +1007,7 @@ function createSustainabilityAccounts({
     },
     async listMembers(identity) {
       const who = await session(identity);
-      const c = await db.runTransaction((tx) => access(tx, who, true));
+      const c = await db.runTransaction((tx) => teamAccess(tx, who));
       const [docs, scopedDocs] = await Promise.all([
         users.where('orgId', '==', c.orgId).limit(500).get(),
         v2Users.where('orgId', '==', c.orgId).limit(500).get(),
@@ -619,7 +1018,7 @@ function createSustainabilityAccounts({
       return {
         orgId: c.orgId,
         members: [...byUid.values()].map((d) => member(d.id, d.data())),
-        grantableRoles: c.org.data().accountType === ACTION_OWNER ? OWNER_INVITABLE_ROLES : INVITED_ROLES,
+        grantableRoles: c.isOwner ? [...INVITED_ROLES, ...(c.org.data().accountType === ACTION_OWNER ? [ACTION_OWNER] : [])] : ['org_member', 'org_analyst'],
       };
     },
     async updateMember(identity, uid, body) {
@@ -629,7 +1028,7 @@ function createSustainabilityAccounts({
       if (!Number.isInteger(body.version) || body.version < 1)
         fail(400, 'A member version is required.');
       if (body.role !== undefined && !INVITED_ROLES.includes(body.role))
-        fail(400, 'Only admin or analyst can be assigned here.');
+        fail(400, 'Choose Admin, Member or Analyst.');
       if (
         body.status !== undefined &&
         !['active', 'inactive'].includes(body.status)
@@ -638,12 +1037,14 @@ function createSustainabilityAccounts({
       if (body.role === undefined && body.status === undefined)
         fail(400, 'Choose a role or status to change.');
       return db.runTransaction(async (tx) => {
-        const c = await access(tx, who, true),
+        const c = await teamAccess(tx, who),
           target = await membershipDoc(tx, uid);
         if (!target.exists) fail(404, 'Member not found.');
         const old = target.data();
         if (!membershipV2(old) || old.orgId !== c.orgId)
           fail(403, 'This member belongs to another organisation.');
+        if (!c.isOwner && (!['org_member', 'org_analyst'].includes(old.role) || (body.role && !['org_member', 'org_analyst'].includes(body.role))))
+          fail(403, 'Admins can manage members and analysts only.');
         if (old.revision !== body.version)
           fail(409, 'This member changed. Refresh before updating.');
         const role = body.role || old.role,
@@ -717,7 +1118,8 @@ function createSustainabilityAccounts({
         ref = invites.doc();
       let link;
       const data = await db.runTransaction(async (tx) => {
-        const c = await access(tx, who, true);
+        const c = await teamAccess(tx, who);
+        if (!c.isOwner && !['org_member', 'org_analyst'].includes(body.role)) fail(403, 'Admins can invite members and analysts only.');
         if (body.role === ACTION_OWNER && c.org.data().accountType !== ACTION_OWNER)
           fail(403, 'Service-provider organisations cannot transfer their owner role through invitations.');
         link = url(token);
@@ -891,6 +1293,7 @@ function createSustainabilityAccounts({
         return {
           email: data.email,
           role: data.role,
+          initialOwner: data.initialOwner === true,
           organisation: organisation(org.id, org.data()),
           expiresAt: data.expiresAt,
         };
@@ -930,7 +1333,7 @@ function createSustainabilityAccounts({
         const membership = scopedOld.exists ? scopedOld : old;
         const existingMembership = membership.data();
         const ownerTransferToExistingMember =
-          data.role === ACTION_OWNER &&
+          (data.role === ACTION_OWNER || (data.adminManaged && data.role === 'org_owner')) &&
           membership.exists &&
           membershipV2(existingMembership) &&
           existingMembership.orgId === org.id &&
@@ -951,17 +1354,17 @@ function createSustainabilityAccounts({
         )
           fail(409, 'This invitation is no longer current.');
         let previousOwner = null;
-        if (data.role === ACTION_OWNER) {
+        if ((data.role === ACTION_OWNER && !data.initialOwner) || (data.adminManaged && data.role === 'org_owner' && (org.data().ownerUids || []).length)) {
           const owners = org.data().ownerUids || [];
           if (owners.length !== 1 || owners[0] === who.uid)
             fail(409, 'This organisation cannot complete an owner transfer.');
-          previousOwner = await tx.get(users.doc(identifier(owners[0])));
+          previousOwner = await membershipDoc(tx, identifier(owners[0]));
           const previous = previousOwner.data();
           if (
             !previousOwner.exists ||
             !membershipV2(previous) ||
             previous.orgId !== org.id ||
-            previous.role !== ACTION_OWNER ||
+            previous.role !== org.data().accountType ||
             previous.status !== 'active'
           )
             fail(409, 'The current organisation owner is not active.');
@@ -981,8 +1384,10 @@ function createSustainabilityAccounts({
             orgId: org.id,
             accountType: org.data().accountType,
             lineOfBusiness: org.data().lineOfBusiness || null,
-            role: data.role,
-            roles: [data.role],
+            role: data.role === 'org_owner' ? org.data().accountType : data.role,
+            roles: data.role === 'org_owner' ? [org.data().accountType] : data.initialOwner ? (org.data().accountTypes || [data.role]) : [data.role],
+            ...(data.initialOwner ? { accountTypes: org.data().accountTypes || [data.role],
+              serviceTypes: org.data().serviceTypes || [], serviceType: org.data().serviceType || null } : {}),
             scope: { type: 'org' },
             status: 'active',
             membershipVersion: 2,
@@ -998,10 +1403,19 @@ function createSustainabilityAccounts({
         else if (old.exists) tx.create(v2Users.doc(who.uid), user);
         else tx.create(users.doc(who.uid), user);
         if (!old.exists || membershipV2(old.data())) tx.set(legacy(who.uid), user, { merge: true });
+        if (data.initialOwner === true || (data.adminManaged && data.role === 'org_owner' && !previousOwner)) {
+          tx.update(org.ref, {
+            ownerUids: [who.uid],
+            initialOwnerInvitationId: null, adminOwnerInvitationId: null,
+            revision: (org.data().revision || 0) + 1,
+            updatedAt: stamp,
+          });
+          audit(tx, who.uid, 'sustainability.initial_owner.accepted', org.id, who.uid, { invitationId: ref.id });
+        }
         if (previousOwner) {
           const former = previousOwner.data(),
             inactive = {
-              status: 'inactive',
+              ...(data.adminManaged ? { status: 'active', role: 'org_admin', roles: ['org_admin'] } : { status: 'inactive' }),
               revision: former.revision + 1,
               updatedAt: stamp,
               updatedBy: who.uid,
@@ -1009,11 +1423,11 @@ function createSustainabilityAccounts({
               ownerTransferredAt: stamp,
             };
           tx.set(previousOwner.ref, inactive, { merge: true });
-          tx.set(legacy(previousOwner.id), inactive, { merge: true });
+          if (!previousOwner.ref.path.startsWith('partnerV2Users/')) tx.set(legacy(previousOwner.id), inactive, { merge: true });
           tx.update(org.ref, {
             ownerUids: [who.uid],
             revision: org.data().revision + 1,
-            updatedAt: stamp,
+            updatedAt: stamp, adminOwnerInvitationId: null,
           });
           audit(
             tx,
@@ -1042,7 +1456,7 @@ function createSustainabilityAccounts({
         return {
           user: member(who.uid, user),
           organisation: organisation(org.id, org.data()),
-          ...(previousOwner ? { ownerTransfer: { formerOwnerUid: previousOwner.id } } : {}),
+          ...(previousOwner && !data.adminManaged ? { ownerTransfer: { formerOwnerUid: previousOwner.id } } : {}),
         };
       });
       if (result.ownerTransfer) {

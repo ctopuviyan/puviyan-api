@@ -20,8 +20,9 @@ if (!process.env.K_SERVICE) {
   require('dotenv').config({ path: path.resolve(process.cwd(), envFile) });
 }
 
-const { initializeFirebase, initializePartnerFirebase } = require('./config/firebase.config');
+const { initializeFirebase, initializePartnerFirebase, getFirestore } = require('./config/firebase.config');
 const { errorHandler } = require('./middleware/error.middleware');
+const { apiLimiter } = require('./middleware/rateLimit.middleware');
 
 // Import routes
 const rewardsRoutes = require('./routes/rewards.routes');
@@ -90,12 +91,12 @@ if (API_SERVICE_SURFACE === 'partner') {
   // The partner API has its own Cloud Run lifecycle. Expose the authenticated
   // partner-app surface and the shared partner signup/profile-photo endpoints;
   // consumer rewards, points, redemption, and admin routes stay on puviyan-api.
-  app.use(`/api/${API_VERSION}/partner-app`, createPartnerAppRouter());
+  app.use(`/api/${API_VERSION}/partner-app`, createPartnerAppRouter({ consumerDb: getFirestore() }));
   app.use(`/api/${API_VERSION}/upload`, uploadRoutes);
   // Mount only the public invite onboarding endpoints required by the mobile app.
   // Keep legacy consumer/portal admin signup routes on the shared API.
   app.get(`/api/${API_VERSION}/public/organizations`, signupController.getPublicOrganizations);
-  app.post(`/api/${API_VERSION}/signup/request`, signupController.submitSignupRequest);
+  app.post(`/api/${API_VERSION}/signup/request`, apiLimiter, signupController.submitSignupRequest);
   app.get(`/api/${API_VERSION}/signup/validate`, signupController.validateSignupToken);
 } else {
   // Shared consumer and portal API.
@@ -104,7 +105,7 @@ if (API_SERVICE_SURFACE === 'partner') {
   app.use(`/api/${API_VERSION}/redemption`, redemptionRoutes);
   app.use(`/api/${API_VERSION}/partners`, partnerRoutes);
   app.use(`/api/${API_VERSION}/partner`, partnerPortalRoutes);
-  app.use(`/api/${API_VERSION}/partner-app`, createPartnerAppRouter());
+  app.use(`/api/${API_VERSION}/partner-app`, createPartnerAppRouter({ consumerDb: getFirestore() }));
   app.use(`/api/${API_VERSION}/points`, pointsRoutes);
   app.use(`/api/${API_VERSION}/admin`, adminRoutes);
   app.use(`/api/${API_VERSION}/upload`, uploadRoutes);

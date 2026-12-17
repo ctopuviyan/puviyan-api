@@ -1,5 +1,5 @@
-const KNOWN_ROLES = new Set(['puviyan_admin', 'org_admin', 'org_analyst', 'partner_admin', 'partner_staff', 'partner_user', 'sustainability_action_owner', 'sustainability_service_provider']);
-const WRITE_ROLES = new Set(['puviyan_admin', 'org_admin', 'partner_admin', 'partner_staff', 'partner_user', 'sustainability_action_owner', 'sustainability_service_provider']);
+const KNOWN_ROLES = new Set(['puviyan_admin', 'org_admin', 'org_member', 'org_analyst', 'partner_admin', 'partner_staff', 'partner_user', 'sustainability_action_owner', 'sustainability_service_provider']);
+const WRITE_ROLES = new Set(['puviyan_admin', 'org_admin', 'org_member', 'partner_admin', 'partner_staff', 'partner_user', 'sustainability_action_owner', 'sustainability_service_provider']);
 function fail(status, message) { const error = new Error(message); error.status = status; throw error; }
 function contextFor(uid, user, collaborations = {}) {
   if (!user || (user.status && user.status !== 'active')) fail(403, 'Your partner access is not active. Contact your administrator.');

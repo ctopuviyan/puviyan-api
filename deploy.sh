@@ -27,13 +27,17 @@ if [ "$ENVIRONMENT" == "stage" ]; then
   PROJECT_ID="puviyan-stage"
   SERVICE_NAME="puviyan-api-staging"
   PARTNER_TREE_PHOTO_BUCKET="${PARTNER_TREE_PHOTO_BUCKET:-puviyan-stage-partner-tree-photos}"
-  STAGE_AI_ENV=",PLANTING_AI_ENABLED=false"
+  PARTNER_ADMIN_API_BASE_URL="${PARTNER_ADMIN_API_BASE_URL:-https://puviyan-partner-api-stage-sbkl4nndtq-el.a.run.app/api/v1/partner-app/v2}"
+  STAGE_AI_ENV=",PLANTING_AI_ENABLED=false,PARTNER_ADMIN_API_BASE_URL=$PARTNER_ADMIN_API_BASE_URL"
 elif [ "$ENVIRONMENT" == "prod" ]; then
   ENV_FILE=".env.production"
   SERVICE_ACCOUNT="service-account-prod.json"
   PROJECT_ID="puviyan-prod"
   SERVICE_NAME="puviyan-api-prod"
   STAGE_AI_ENV=""
+  if [ -n "${PARTNER_ADMIN_API_BASE_URL:-}" ]; then
+    STAGE_AI_ENV=",PARTNER_ADMIN_API_BASE_URL=$PARTNER_ADMIN_API_BASE_URL"
+  fi
 fi
 
 if [ ! -f "$ENV_FILE" ]; then
