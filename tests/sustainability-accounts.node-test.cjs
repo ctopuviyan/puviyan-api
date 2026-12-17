@@ -776,3 +776,39 @@ test('reactivating an existing owner restores ownership bookkeeping without perm
   );
   assert.deepEqual(org.ownerUids.sort(), ['coowner', 'newbie']);
 });
+
+test('admin dashboard returns active organisations and consumer reward totals only to admins', async () => {
+  const f = fixture();
+  f.add('root');
+  f.add('admin');
+  f.db.data.set('organizations/orgA', { name: 'A', status: 'active' });
+  f.db.data.set('organizations/orgB', { name: 'B', status: 'inactive' });
+  f.db.data.set('rewards/public', { orgId: null, status: 'active' });
+  f.db.data.set('rewards/owned', { orgId: 'orgA', status: 'active' });
+  f.db.data.set('redemptions/one', { orgId: 'orgA', status: 'redeemed' });
+  const result = await f.v2.adminDashboard(f.who('root'));
+  assert.deepEqual(result.organisations.map(o => o.id), ['orgA']);
+  assert.equal(result.organisations[0].rewards.total, 1);
+  assert.equal(result.organisations[0].redemptions.redeemed, 1);
+  assert.equal(result.publicRewards.total, 1);
+  await reject(f.v2.adminDashboard(f.who('admin')), 403);
+});
+
+test('password reset requires a verified reset-purpose code and revokes sessions', async () => {
+  let code;
+  const f = fixture({ sendEmailOtp: async (message) => { code = message.code; return { success: true }; } });
+  f.auth.getUserByEmail = async (address) => {
+    const user = [...f.identities.values()].find(u => u.email === address);
+    if (!user) throw Object.assign(Error('not found'), { code: 'auth/user-not-found' });
+    return user;
+  };
+  const address = f.who('newbie').email;
+  await f.v2.sendEmailVerificationCode({ email: address, purpose: 'password_reset' });
+  await reject(f.v2.resetPassword({ email: address, verificationToken: 'x'.repeat(40), newPassword: 'Strong9!Pass' }), 400);
+  const verified = await f.v2.verifyEmailVerificationCode({ email: address, code, purpose: 'password_reset' });
+  const reset = { email: address, verificationToken: verified.verificationToken, newPassword: 'Strong9!Pass' };
+  assert.deepEqual(await f.v2.resetPassword(reset), { passwordReset: true });
+  assert.equal(f.identities.get('newbie').password, 'Strong9!Pass');
+  assert.deepEqual(f.revoked, ['newbie']);
+  await reject(f.v2.resetPassword(reset), 400);
+});

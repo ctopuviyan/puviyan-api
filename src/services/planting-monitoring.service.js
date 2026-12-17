@@ -57,7 +57,11 @@ function createPlantingMonitoring({
       tx.get(db.collection("partnerUsers").doc(context.uid)),
       tx.get(projectRef),
     ]);
-    const c = contextFor(context.uid, user.exists ? user.data() : null);
+    const c = contextFor(
+      context.uid,
+      user.exists ? user.data() : null,
+      context.collaborations || {},
+    );
     assertProject(c, project.exists ? project.data() : null, write);
     if (project.data().scope !== "plant_trees")
       fail(400, "Planting records belong to Plant Trees projects.");

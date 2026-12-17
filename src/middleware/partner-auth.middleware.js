@@ -23,8 +23,17 @@ async function verifyPartnerFirebaseToken(req, res, next) {
     const decodedToken = await getPartnerAuth().verifyIdToken(idToken, true);
 
     const member = await getPartnerFirestore().collection('partnerUsers').doc(decodedToken.uid).get();
-    if (member.data()?.membershipVersion === 2) {
-      return res.status(403).json({message:'Use the sustainability v2 APIs for this account.'});
+    const memberData = member.data() || {};
+    if (memberData.membershipVersion === 2) {
+      const roles = new Set([...(memberData.roles || []), memberData.role].filter(Boolean));
+      const activeSuperAdminDashboardRead =
+        memberData.status === 'active' &&
+        roles.has('puviyan_admin') &&
+        req.method === 'GET' &&
+        ['/me', '/dashboard/metrics'].includes(req.path);
+      if (!activeSuperAdminDashboardRead) {
+        return res.status(403).json({message:'Use the sustainability v2 APIs for this account.'});
+      }
     }
     req.partnerUser = {
       uid: decodedToken.uid,

@@ -66,10 +66,25 @@ async function getPublicOrganizations() {
 /**
  * Submit a signup request (public endpoint)
  */
-async function submitSignupRequest({ email, name, organizationName, existingOrgId, reason, requestedRoles = [] }) {
+async function submitSignupRequest({
+  email, name, organizationName, existingOrgId, reason, requestedRoles = [],
+  requestType = 'partner_access', mobileNumber, organizationType,
+  otherOrganizationType, notes,
+}) {
   email = typeof email === 'string' ? email.trim().toLowerCase() : email;
   name = typeof name === 'string' ? name.trim() : name;
+  const isGetStarted = requestType === 'organization_get_started';
   const allowedRequests = ['org_admin','org_analyst','partner_admin','partner_staff','partner_user'];
+  const allowedOrganizationTypes = [
+    'NGO, trust or foundation',
+    'Government or local body',
+    'Educational or research institution',
+    'Company',
+    'Other',
+  ];
+  if (!['partner_access', 'organization_get_started'].includes(requestType)) {
+    throw new ApiError(400, ERROR_CODES.VALIDATION_ERROR, 'Choose a supported request type');
+  }
   if (!Array.isArray(requestedRoles) || requestedRoles.some(r => !allowedRequests.includes(r))) {
     throw new ApiError(400, ERROR_CODES.VALIDATION_ERROR, 'Choose supported partner roles');
   }
@@ -77,6 +92,38 @@ async function submitSignupRequest({ email, name, organizationName, existingOrgI
   
   if (!email || !name || !organizationName) {
     throw new ApiError(HTTP_STATUS.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, 'Email, name, and organization name are required');
+  }
+
+  let contactNumber = null;
+  let normalizedOtherOrganizationType = null;
+  let requestNotes = typeof notes === 'string' ? notes.trim() : '';
+  if (isGetStarted) {
+    contactNumber = typeof mobileNumber === 'string' ? mobileNumber.replace(/\D/g, '') : '';
+    const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+    if (!validEmail || name.length < 2 || name.length > 50 ||
+        name.split(/\s+/).filter(Boolean).length < 2) {
+      throw new ApiError(400, ERROR_CODES.VALIDATION_ERROR, 'Enter your full name and a valid email address.');
+    }
+    if (!/^\d{10}$/.test(contactNumber)) {
+      throw new ApiError(400, ERROR_CODES.VALIDATION_ERROR, 'Enter a valid 10-digit mobile number.');
+    }
+    if (organizationName.length < 2 || organizationName.length > 150) {
+      throw new ApiError(400, ERROR_CODES.VALIDATION_ERROR, 'Enter an organization name between 2 and 150 characters.');
+    }
+    if (!allowedOrganizationTypes.includes(organizationType)) {
+      throw new ApiError(400, ERROR_CODES.VALIDATION_ERROR, 'Choose a supported organization type.');
+    }
+    if (organizationType === 'Other') {
+      normalizedOtherOrganizationType = typeof otherOrganizationType === 'string'
+        ? otherOrganizationType.trim()
+        : '';
+      if (!normalizedOtherOrganizationType || normalizedOtherOrganizationType.length > 100) {
+        throw new ApiError(400, ERROR_CODES.VALIDATION_ERROR, 'Describe the organization type in 100 characters or fewer.');
+      }
+    }
+    if (requestNotes.length > 1000) {
+      throw new ApiError(400, ERROR_CODES.VALIDATION_ERROR, 'Notes must be 1000 characters or fewer.');
+    }
   }
 
   if (existingOrgId && (await db.collection('organizations').doc(existingOrgId).get()).data()?.membershipVersion === 2) {
@@ -112,15 +159,31 @@ async function submitSignupRequest({ email, name, organizationName, existingOrgI
     email,
     name,
     organizationName,
+    requestType,
+    ...(isGetStarted ? {
+      mobileNumber: `+91${contactNumber}`,
+      organizationType,
+      otherOrganizationType: normalizedOtherOrganizationType,
+      notes: requestNotes,
+    } : {}),
     assignedOrgId: existingOrgId || null, // If user selected existing org, store it
     requestedRoles: [...new Set(requestedRoles)],
-    reason: reason || '',
+    reason: isGetStarted ? requestNotes : (reason || ''),
     status: 'pending', // pending, approved, rejected
     createdAt: FieldValue.serverTimestamp(),
     updatedAt: FieldValue.serverTimestamp(),
   };
 
   const requestRef = await db.collection('signupRequests').add(requestData);
+
+  if (isGetStarted) {
+    const acknowledgement = await require('./email.service').sendGetStartedAcknowledgement({
+      to: email,
+      name,
+      organizationName,
+    });
+    await requestRef.set({ acknowledgementEmailSent: acknowledgement.success === true }, { merge: true });
+  }
 
   return {
     id: requestRef.id,

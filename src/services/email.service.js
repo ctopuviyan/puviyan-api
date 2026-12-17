@@ -128,6 +128,27 @@ The Puviyan Team
   }
 }
 
+async function sendGetStartedAcknowledgement({ to, name, organizationName }) {
+  const escapeHtml = (value) => String(value || '').replace(/[&<>\"']/g, (char) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', "'": '&#39;',
+  }[char]));
+  const safeName = escapeHtml(name);
+  const safeOrganization = escapeHtml(organizationName);
+  try {
+    const info = await createTransporter().sendMail({
+      from: `\"Puviyan Team\" <${process.env.SMTP_USER || 'cto@puviyan.com'}>`,
+      to,
+      subject: 'We received your organization request',
+      text: `Hi ${name},\n\nWe received your Get started request for ${organizationName}. Our team will call or email you within 2 working days. Please keep any organization registration details handy.\n\nRegards,\nThe Puviyan Team`,
+      html: `<!doctype html><html><body style=\"margin:0;background:#f3f4f6;font-family:Arial,sans-serif;color:#1f2937\"><main style=\"max-width:520px;margin:32px auto;padding:28px;background:#fff;border-radius:12px\"><p style=\"color:#168443;font-weight:700\">I AM PUVIYAN ORG</p><h1 style=\"font-size:22px\">We received your request</h1><p>Hi ${safeName},</p><p>We received your Get started request for <strong>${safeOrganization}</strong>.</p><p>Our team will call or email you within 2 working days. Please keep any organization registration details handy, such as an NGO Darpan ID, trust or society registration, or a government letter.</p><p>Regards,<br><strong>The Puviyan Team</strong></p></main></body></html>`,
+    });
+    return { success: true, messageId: info.messageId };
+  } catch (error) {
+    console.error('Failed to send Get started acknowledgement:', error);
+    return { success: false, error: error.message };
+  }
+}
+
 async function sendEmailVerificationCode({ to, code, expiresInMinutes = 10, organisationName = null }) {
   const safeCode = String(code).replace(/[^0-9]/g, '');
   if (!/^\d{6}$/.test(safeCode)) throw new Error('A six-digit verification code is required.');
@@ -459,8 +480,48 @@ All rights reserved © 2025 Puviyan Digital Solutions Private Limited
   }
 }
 
+const escapeAccess = value => String(value || '').replace(/[&<>"']/g, c =>
+  ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+function accessTemplate(title, content) {
+  return `<!doctype html><html><body style="margin:0;background:#edf0ec;font-family:Arial,sans-serif;color:#192b22">
+    <div style="max-width:590px;margin:24px auto;padding:0 12px"><div style="background:#e2f0e2;padding:18px 24px;border-radius:12px 12px 0 0;color:#256b35;font-weight:bold">I am Puviyan Org</div>
+    <div style="background:#fff;padding:26px;border:1px solid #d5e0d6;border-radius:0 0 12px 12px"><h1 style="font-size:24px;color:#193b23">${title}</h1>${content}
+    <hr style="border:0;border-top:1px solid #d5e0d6;margin:22px 0"><p style="font-size:12px;color:#52665a"><a href="https://iampuviyan.com/privacy">Privacy Policy</a> · <a href="https://iampuviyan.com/terms">Terms of Use</a><br>Automated message from Puviyan Digital Solutions Private Limited. Please do not reply.</p></div></div></body></html>`;
+}
+async function sendAccessRequestNotice({ to, name, email, organizationName, mobileNumber, organizationType, reason, requestId }) {
+  const base = process.env.PARTNER_PORTAL_URL;
+  let url;
+  try { url = new URL('/admin/access-requests?request=' + encodeURIComponent('partner-' + requestId), base); }
+  catch (_) { return { success: false }; }
+  if (url.protocol !== 'https:' || url.username || url.password) return { success: false };
+  const safe = escapeAccess;
+  const html = accessTemplate('New access request', `<p>${safe(name)} requested organization access. Review the request in the admin portal.</p>
+    <div style="background:#eaf2e9;padding:16px;border-radius:8px"><p>Organization: <b>${safe(organizationName)}</b></p>
+    <p>Requested by: <b>${safe(name)}</b></p><p>Email: ${safe(email)}</p><p>Mobile: ${safe(mobileNumber)}</p>
+    <p>Type: ${safe(organizationType)}</p><p>Reason: ${safe(reason)}</p><p>Status: Pending review</p></div>
+    <p><a style="display:inline-block;background:#286e37;color:white;padding:12px 20px;border-radius:8px;text-decoration:none" href="${safe(url.toString())}">Review request →</a></p>`);
+  const info = await createTransporter().sendMail({ from: `"NGO Onboarding" <${process.env.SMTP_USER || 'cto@puviyan.com'}>`,
+    to, subject: 'New access request: ' + String(organizationName).replace(/[\r\n]/g, ' '), html });
+  return { success: true, messageId: info.messageId };
+}
+async function sendAccessApproved({ email, name, organizationName, signupUrl }) {
+  const safe = escapeAccess;
+  const first = String(name || '').split(/\s+/)[0];
+  const html = accessTemplate('You’re approved, ' + safe(first), `<p>We’ve verified <b>${safe(organizationName)}</b>. You can now sign up with <b>${safe(email)}</b>.</p>
+    <p>You’ll be the owner of your organization and can invite your team.</p>
+    <p><a style="display:inline-block;background:#286e37;color:white;padding:12px 20px;border-radius:8px;text-decoration:none" href="${safe(signupUrl)}">Complete signup →</a></p>
+    <p>Install the I am Puviyan Org app and sign in with this same email to complete the invitation.</p>
+    <p style="font-size:13px;color:#52665a">If you didn’t request access, you can ignore this email.</p>`);
+  const info = await createTransporter().sendMail({ from: `"I am Puviyan Org" <${process.env.SMTP_USER || 'cto@puviyan.com'}>`,
+    to: email, subject: 'Your request for ' + String(organizationName).replace(/[\r\n]/g, ' ') + ' is approved', html });
+  return { success: true, messageId: info.messageId };
+}
+
 module.exports = {
+  sendAccessRequestNotice,
+  sendAccessApproved,
   sendSignupLinkEmail,
+  sendGetStartedAcknowledgement,
   sendEmailVerificationCode,
   sendRejectionEmail,
   sendRewardApprovalEmail,
