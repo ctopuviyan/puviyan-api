@@ -580,3 +580,16 @@ test("real API entry point mounts the new router with its existing Firebase inst
     }
   }
 });
+
+test('tree pricing quotes require authentication and gallery uploads require write access', async () =>
+  fixture(async ({ request }) => {
+    assert.equal((await request('/tree-project-price?treeGoal=100', null)).status, 401);
+    const quote = await request('/tree-project-price?treeGoal=101', 'reader');
+    assert.equal(quote.status, 200);
+    assert.equal((await quote.json()).amount, 6000);
+    assert.equal((await request('/tree-project-price?treeGoal=0')).status, 400);
+    const photo = new FormData();
+    photo.set('file', new Blob([Buffer.from([255, 216, 255])]), 'test.jpg');
+    assert.equal((await request('/projects/p1/gallery', 'reader', photo)).status, 403);
+    assert.equal((await request('/projects/p1/gallery', 'other', photo)).status, 403);
+  }));

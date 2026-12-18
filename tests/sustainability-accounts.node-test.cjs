@@ -872,3 +872,30 @@ test('ownership transfer requires recent authentication and retains the former o
   assert.equal((await f.v2.account(other)).user.role, ACTION_OWNER);
   assert.notEqual(f.identities.get('newbie').disabled, true);
 });
+
+test('email lookup joins only the matching invitation after bound verification', async () => {
+  let code;
+  const f = fixture({ sendEmailOtp: async m => { code = m.code; return { success: true }; } });
+  const ownerEmail = f.who('newbie').email;
+  await f.v2.sendEmailVerificationCode({ email: ownerEmail });
+  const ownerVerification = await f.v2.verifyEmailVerificationCode({ email: ownerEmail, code });
+  const owner = await f.register('newbie', { ...input, emailVerificationToken: ownerVerification.verificationToken });
+  const invitee = f.add('emailInvitee');
+  const other = f.add('unrelated');
+  const link = await f.v2.invite(f.who('newbie'), { email: invitee.email, role: 'org_analyst' });
+  const lookup = await f.v2.lookupEmailInvitations(invitee.email);
+  assert.equal(lookup.invitations.length, 1);
+  assert.equal(lookup.invitations[0].organisation.id, owner.organisation.id);
+  assert.equal(JSON.stringify(lookup).includes(f.token(link)), false);
+  const invitationId = lookup.invitations[0].id;
+  await reject(f.v2.sendEmailVerificationCode({ email: other.email, invitationId }), 403);
+  await f.v2.sendEmailVerificationCode({ email: invitee.email, invitationId });
+  const verified = await f.v2.verifyEmailVerificationCode({ email: invitee.email, code, invitationId });
+  await reject(f.v2.acceptInvitation(other, { invitationId, emailVerificationToken: verified.verificationToken }), 403);
+  const joined = await f.v2.acceptInvitation(invitee, {
+    invitationId, emailVerificationToken: verified.verificationToken, ...profile,
+  });
+  assert.equal(joined.organisation.id, owner.organisation.id);
+  assert.equal(joined.user.role, 'org_analyst');
+  assert.equal((await f.v2.lookupEmailInvitations(invitee.email)).invitations.length, 0);
+});

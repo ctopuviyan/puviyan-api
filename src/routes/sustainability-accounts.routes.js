@@ -55,6 +55,10 @@ function createSustainabilityRouter({ db, consumerDb, auth, options = {}, getBuc
     }
     return result;
   }
+  router.post('/invitations/lookup', wrap(async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.json(await service.lookupEmailInvitations(req.body.email));
+  }));
   router.post(
     '/invitations/validate',
     wrap(async (req, res) =>
@@ -146,6 +150,20 @@ function createSustainabilityRouter({ db, consumerDb, auth, options = {}, getBuc
     if (sharedSurface) fail(503, 'The Partner organisation write service is not configured.');
     return local();
   }
+  router.get('/admin/tree-pricing', wrap(async (req, res) => {
+    if (sharedSurface) {
+      if (!partnerWriteBase) fail(503, 'Partner pricing service is not configured.');
+      return res.json(await partnerWrite(req, '/admin/tree-pricing', 'GET'));
+    }
+    res.json(await service.pricingAdmin(req.identity));
+  }));
+  router.put('/admin/tree-pricing', wrap(async (req, res) => {
+    if (sharedSurface) {
+      if (!partnerWriteBase) fail(503, 'Partner pricing service is not configured.');
+      return res.json(await partnerWrite(req, '/admin/tree-pricing', 'PUT', req.body));
+    }
+    res.json(await service.pricingAdmin(req.identity, req.body));
+  }));
   router.get('/admin/organisations/:id/team', wrap(async (req, res) =>
     res.json(await service.adminTeam(req.identity, req.params.id))));
   router.post('/admin/organisations/:id/team/invitations/:invitationId/revoke', wrap(async (req, res) =>

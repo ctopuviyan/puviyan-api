@@ -310,7 +310,7 @@ function createSustainabilityAccounts({
   async function linkIn(tx, ref, token) {
     const doc = await tx.get(ref),
       data = doc.data();
-    if (!doc.exists || data.tokenHash !== hash(token))
+    if (!doc.exists || (token !== null && data.tokenHash !== hash(token)))
       fail(404, 'Invalid invitation.');
     checkLink(data);
     const org = await tx.get(orgs.doc(identifier(data.orgId)));
@@ -360,6 +360,16 @@ function createSustainabilityAccounts({
       .get();
     if (!found.docs.length) fail(404, 'Invalid invitation.');
     return found.docs[0].ref;
+  }
+  // An email lookup never returns the invitation secret. Joining still requires
+  // an OTP bound to this invitation and an authenticated matching email.
+  async function invitationForEmail(id, address) {
+    if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(id))
+      fail(400, 'Invalid invitation.');
+    const ref = invites.doc(id);
+    const result = await db.runTransaction(tx => linkIn(tx, ref, null));
+    if (result.data.email !== address) fail(403, 'Use the invited email address.');
+    return ref;
   }
   async function requirePortalAdmin(who, tx = null) {
     const ref = users.doc(who.uid);
@@ -644,15 +654,45 @@ function createSustainabilityAccounts({
       });
       return { id: ref.id, signupUrl: link, ...(await deliver(result, link)) };
     },
+    async pricingAdmin(identity, body = null) {
+      const who = await session(identity);
+      await requirePortalAdmin(who);
+      const pricing = require('./tree-project-pricing.service').createTreePricing(db);
+      return body === null ? pricing.config() : pricing.update(body, who.uid);
+    },
+    async lookupEmailInvitations(addressValue) {
+      const address = email(addressValue);
+      const found = await invites.where('email', '==', address).limit(100).get();
+      const result = [];
+      let expired = false;
+      for (const doc of found.docs) {
+        const data = doc.data();
+        if (data.used || data.revoked) continue;
+        if (Date.parse(data.expiresAt) <= now().getTime()) { expired = true; continue; }
+        try {
+          const checked = await db.runTransaction(tx => linkIn(tx, doc.ref, null));
+          result.push({ id: doc.id, organisation: { id: checked.org.id, name: checked.org.data().name }, role: checked.data.role });
+        } catch (error) {
+          if (![403, 404, 409].includes(error.status || error.statusCode)) throw error;
+        }
+      }
+      return { invitations: result, expired: !result.length && expired };
+    },
     async sendEmailVerificationCode(body) {
-      fields(body, ['email', 'invitationToken', 'purpose']);
+      fields(body, ['email', 'invitationToken', 'invitationId', 'purpose']);
       const address = email(body.email);
       const requestedPurpose = body.purpose ?? 'registration';
       if (!['registration', 'password_reset'].includes(requestedPurpose) ||
           (body.invitationToken != null && requestedPurpose !== 'registration'))
         fail(400, 'Unsupported email verification purpose.');
       let invitationId = null, orgName = null;
-      if (body.invitationToken != null) {
+      if (body.invitationId != null) {
+        if (body.invitationToken != null || requestedPurpose !== 'registration') fail(400, 'Invalid invitation.');
+        const ref = await invitationForEmail(body.invitationId, address);
+        const result = await db.runTransaction(tx => linkIn(tx, ref, null));
+        invitationId = ref.id;
+        orgName = result.org.data().name || null;
+      } else if (body.invitationToken != null) {
         const ref = await findLink(body.invitationToken);
         const result = await db.runTransaction((tx) => linkIn(tx, ref, body.invitationToken));
         if (result.data.email !== address) fail(403, 'Use the email address on this invitation.');
@@ -682,7 +722,7 @@ function createSustainabilityAccounts({
       return { sent: true, expiresInSeconds: 600, resendAfterSeconds: 60 };
     },
     async verifyEmailVerificationCode(body) {
-      fields(body, ['email', 'code', 'invitationToken', 'purpose']);
+      fields(body, ['email', 'code', 'invitationToken', 'invitationId', 'purpose']);
       const address = email(body.email), code = body.code;
       const requestedPurpose = body.purpose ?? 'registration';
       if (!['registration', 'password_reset'].includes(requestedPurpose) ||
@@ -690,7 +730,10 @@ function createSustainabilityAccounts({
         fail(400, 'Unsupported email verification purpose.');
       if (typeof code !== 'string' || !/^\d{6}$/.test(code)) fail(400, 'Enter the six-digit code from your email.');
       let invitationId = null;
-      if (body.invitationToken != null) {
+      if (body.invitationId != null) {
+        if (body.invitationToken != null || requestedPurpose !== 'registration') fail(400, 'Invalid invitation.');
+        invitationId = (await invitationForEmail(body.invitationId, address)).id;
+      } else if (body.invitationToken != null) {
         const ref = await findLink(body.invitationToken);
         const result = await db.runTransaction((tx) => linkIn(tx, ref, body.invitationToken));
         if (result.data.email !== address) fail(403, 'Use the email address on this invitation.');
@@ -1416,7 +1459,7 @@ function createSustainabilityAccounts({
     },
     async acceptInvitation(identity, body) {
       const who = await session(identity);
-      fields(body, ['token', 'firstName', 'lastName', 'title', 'emailVerificationToken']);
+      fields(body, ['token', 'invitationId', 'firstName', 'lastName', 'title', 'emailVerificationToken']);
       const profile = {
         firstName: typeof body.firstName === 'string' ? body.firstName.trim() : '',
         lastName: typeof body.lastName === 'string' ? body.lastName.trim() : '',
@@ -1424,9 +1467,12 @@ function createSustainabilityAccounts({
       };
       if ([profile.firstName, profile.lastName, profile.title].some((v) => v.length > 150))
         fail(400, 'Profile details are too long.');
-      const ref = await findLink(body.token);
+      if (body.token != null && body.invitationId != null) fail(400, 'Choose one invitation.');
+      const ref = body.invitationId != null
+        ? await invitationForEmail(body.invitationId, who.email)
+        : await findLink(body.token);
       const result = await db.runTransaction(async (tx) => {
-        const { data, org } = await linkIn(tx, ref, body.token);
+        const { data, org } = await linkIn(tx, ref, body.invitationId != null ? null : body.token);
         if (data.email !== who.email)
           fail(403, 'Sign in with the email that received this invitation.');
         const [old, scopedOld] = await Promise.all([
