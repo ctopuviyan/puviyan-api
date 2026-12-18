@@ -177,7 +177,7 @@ function createTreeProjectActions({ db, getBucket }) {
     return { id: actionId, ...update };
   }
 
-  async function addEvidence(projectRef, orgId, actionId, uid, file, body) {
+  async function addEvidence(projectRef, orgId, actionId, uid, file, body, project = {}) {
     const name = await actionName(projectRef, actionId);
     if (!file?.buffer) {
       const error = new Error('Choose an image or PDF to upload.');
@@ -210,14 +210,33 @@ function createTreeProjectActions({ db, getBucket }) {
     const evidenceId = crypto.randomUUID();
     const storagePath = `partner-projects/${orgId}/${projectRef.id}/site-actions/${actionId}/${evidenceId}.${safeExtension}`;
     const storageFile = getBucket().file(storagePath);
-    await storageFile.save(file.buffer, { resumable: false, contentType: mimeType, metadata: { cacheControl: 'private, max-age=604800, immutable' } });
     const now = new Date().toISOString();
+    let metadata = {};
+    if (body.metadata) {
+      try { metadata = JSON.parse(body.metadata); } catch (_) {
+        const error = new Error('Invalid photo metadata.'); error.status = 400; throw error;
+      }
+    }
+    if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) metadata = {};
+    const hasGps = Number.isFinite(metadata.latitude) && Math.abs(metadata.latitude) <= 90 &&
+      Number.isFinite(metadata.longitude) && Math.abs(metadata.longitude) <= 180 &&
+      Number.isFinite(metadata.accuracyMeters) && metadata.accuracyMeters >= 0;
+    const camera = metadata.photoSource === 'camera' && isImage;
+    const { assertProjectBoundary } = require('./partner-project-policy');
+    const inside = hasGps && assertProjectBoundary(project, metadata) === 'inside';
+    const capturedAt = typeof metadata.capturedAt === 'string' && Number.isFinite(Date.parse(metadata.capturedAt))
+      ? new Date(metadata.capturedAt).toISOString() : null;
+    await storageFile.save(file.buffer, { resumable: false, contentType: mimeType, metadata: { cacheControl: 'private, max-age=604800, immutable' } });
     const evidence = {
       projectId: projectRef.id,
       actionId,
       actionName: name,
       stage,
-      caption: typeof body.caption === 'string' ? body.caption.trim().slice(0, 500) : '',
+      caption: typeof body.caption === 'string' ? body.caption.trim().slice(0, 150) : '',
+      ...(capturedAt ? { capturedAt } : {}),
+      ...(camera ? { photoSource: 'camera' } : {}),
+      ...(hasGps ? { latitude: metadata.latitude, longitude: metadata.longitude, accuracyMeters: metadata.accuracyMeters } : {}),
+      gpsValidated: Boolean(camera && hasGps && inside),
       fileName: typeof file.originalname === 'string' ? file.originalname.replace(/[\\/\0-\x1f]/g, '').slice(0, 180) : `evidence.${safeExtension}`,
       contentType: mimeType,
       storagePath,

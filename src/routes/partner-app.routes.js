@@ -738,8 +738,36 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
     if (projectDescription.length > 2000) {
       fail(400, 'Description must be at most 2000 characters.');
     }
+    const landInput = req.body.landDetails;
+    const landDetails = {};
+    if (landInput != null) {
+      if (typeof landInput !== 'object' || Array.isArray(landInput)) fail(400, 'Invalid land details.');
+      for (const key of ['landOwner', 'permissionLetterReference']) {
+        if (landInput[key] != null && landInput[key] !== '') landDetails[key] = text(landInput[key], key, 150);
+      }
+      for (const [key, allowed] of [
+        ['landType', ['Government', 'Public park', 'Institutional', 'Private', 'Community', 'Forest land', 'Wetland']],
+        ['permissionStatus', ['Obtained', 'Applied, awaiting approval', 'Not required']],
+      ]) {
+        if (landInput[key] != null) {
+          if (!allowed.includes(landInput[key])) fail(400, 'Invalid ' + key + '.');
+          landDetails[key] = landInput[key];
+        }
+      }
+      if (landInput.permissionDate) landDetails.permissionDate = validDate(landInput.permissionDate, 'Permission date');
+      if (landInput.existingTreesRemoved != null) {
+        if (typeof landInput.existingTreesRemoved !== 'boolean') fail(400, 'Invalid existing trees response.');
+        landDetails.existingTreesRemoved = landInput.existingTreesRemoved;
+      }
+      if (landInput.existingTreesRemovedCount != null) {
+        if (!landDetails.existingTreesRemoved || !Number.isSafeInteger(landInput.existingTreesRemovedCount) ||
+            landInput.existingTreesRemovedCount < 0) fail(400, 'Invalid removed tree count.');
+        landDetails.existingTreesRemovedCount = landInput.existingTreesRemovedCount;
+      }
+    }
     const project = {
       name: text(req.body.name, 'Project name', 100), description: projectDescription,
+      ...(Object.keys(landDetails).length ? { landDetails } : {}),
       locationName: text(req.body.locationName, 'Location', 200), scope: req.body.scope,
       startDate, endDate,
       ...(treeGoal !== undefined ? { treeGoal } : {}),
@@ -1158,10 +1186,72 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
     ];
     res.json({ project: projectResponse, events: sortLatest(events.docs.map(serialise)), trees: sortLatest(records), activity: sortLatest(reportActivity).slice(0, 200) });
   }));
+  router.post('/projects/:id/report/download', wrap(async (req, res) => {
+    const { ref, project } = await loadProject(req);
+    if (project.scope !== 'plant_trees') fail(400, 'This endpoint is for tree reports.');
+    const now = new Date().toISOString();
+    const reportId = `${project.projectCode || ref.id}-RPT0001`;
+    const account = await db.collection('partnerV2Users').doc(req.context.uid).get();
+    const fallback = account.exists ? account : await db.collection('partnerUsers').doc(req.context.uid).get();
+    const user = fallback.exists ? fallback.data() : {};
+    const org = req.context.orgId ? await db.collection('organizations').doc(req.context.orgId).get() : null;
+    const orgData = org?.exists ? org.data() : {};
+    await ref.collection('activity').add({
+      type: 'report.downloaded', reportId, createdByUid: req.context.uid, createdAt: now,
+      actorName: user.displayName || user.name || req.identity.name || null,
+      actorRole: req.context.roles.join(', '),
+      actorOrganisationName: orgData.name || orgData.organizationName || null,
+    });
+    res.json({ reportId, logged: true });
+  }));
   // Tree planting-site actions and evidence use a separate namespace from
   // water-body outcomes and planting records. All files remain in the private
   // partner tree bucket and are exposed only through short-lived signed URLs.
-  const treeActionUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 15 * 1024 * 1024, files: 1, fields: 2, fieldSize: 2048 } });
+  // Permission letters are private project documents. Authorize before buffering.
+  const permissionLetterUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024, files: 1, fields: 0 } });
+  const permissionAccess = async (req, res, next) => {
+    try {
+      const loaded = await loadProject(req, req.method !== 'GET');
+      if (loaded.project.scope !== 'plant_trees') fail(400, 'Permission letters belong to Plant Trees projects.');
+      req.permissionProject = loaded;
+      next();
+    } catch (error) { next(error); }
+  };
+  router.post('/projects/:id/permission-letter', permissionAccess, permissionLetterUpload.single('file'), wrap(async (req, res) => {
+    const { ref, project } = req.permissionProject;
+    const bytes = req.file?.buffer;
+    const pdf = bytes?.subarray(0, 5).toString() === '%PDF-';
+    const jpeg = bytes?.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+    const png = bytes?.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]));
+    if (!pdf && !jpeg && !png) fail(400, 'Choose a PDF, JPEG or PNG permission letter.');
+    if (bytes.length > 10 * 1024 * 1024) fail(400, 'Permission letter must be at most 10 MB.');
+    const ext = pdf ? 'pdf' : jpeg ? 'jpg' : 'png';
+    const contentType = pdf ? 'application/pdf' : jpeg ? 'image/jpeg' : 'image/png';
+    const storagePath = `partner-projects/${project.orgId}/${ref.id}/permission-letters/${crypto.randomUUID()}.${ext}`;
+    const file = getBucket().file(storagePath);
+    await file.save(bytes, { resumable: false, contentType, metadata: { cacheControl: 'private, no-store' } });
+    const letter = { storagePath, contentType, uploadedAt: new Date().toISOString(), uploadedByUid: req.context.uid };
+    try {
+      await ref.update({ 'landDetails.permissionLetter': letter, updatedAt: letter.uploadedAt });
+    } catch (error) {
+      // Do not delete on an ambiguous commit until the stored reference is checked.
+      const snapshot = await ref.get();
+      if (snapshot.data()?.landDetails?.permissionLetter?.storagePath !== storagePath) {
+        await file.delete({ ignoreNotFound: true }).catch(() => logger.error('Permission letter orphan cleanup failed'));
+        throw error;
+      }
+    }
+    res.status(201).json({ uploaded: true, uploadedAt: letter.uploadedAt });
+  }));
+  router.get('/projects/:id/permission-letter', permissionAccess, wrap(async (req, res) => {
+    const { ref, project } = req.permissionProject;
+    const letter = project.landDetails?.permissionLetter;
+    const prefix = `partner-projects/${project.orgId}/${ref.id}/permission-letters/`;
+    if (!letter?.storagePath?.startsWith(prefix)) fail(404, 'Permission letter not found.');
+    const [url] = await getBucket().file(letter.storagePath).getSignedUrl({ action: 'read', expires: Date.now() + 5 * 60 * 1000 });
+    res.set('Cache-Control', 'private, no-store').json({ url, uploadedAt: letter.uploadedAt });
+  }));
+  const treeActionUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 15 * 1024 * 1024, files: 1, fields: 3, fieldSize: 2048 } });
   router.get('/projects/:id/tree-actions', wrap(async (req, res) => {
     const { ref, project } = await loadProject(req);
     if (project.scope !== 'plant_trees') fail(400, 'Site actions belong to Plant Trees projects.');
@@ -1194,7 +1284,7 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
     } catch (error) { next(error); }
   }, treeActionUpload.single('file'), wrap(async (req, res) => {
     const { ref, project } = req.loadedTreeActionProject;
-    res.status(201).json(await treeProjectActions.addEvidence(ref, project.orgId, req.params.actionId, req.context.uid, req.file, req.body || {}));
+    res.status(201).json(await treeProjectActions.addEvidence(ref, project.orgId, req.params.actionId, req.context.uid, req.file, req.body || {}, project));
   }));
   router.post('/projects/:id/events', wrap(async (req, res) => {
     const { ref, project } = await loadProject(req, true);
@@ -1256,7 +1346,8 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
         const treeCode = `${projectPrefix}_TRE${String(treeSequence).padStart(7, '0')}`;
         const point = { projectId: ref.id, treeId: treeRef.id, orgId: project.orgId, latitude: data.latitude, longitude: data.longitude, accuracyMeters: data.accuracyMeters };
         tx.create(treeRef, { ...data, treeCode, projectId: ref.id, orgId: project.orgId, departmentId: project.departmentId || null,
-          storagePath, fingerprint, createdByUid: req.context.uid, createdAt, verificationStatus: 'submitted' });
+          storagePath, fingerprint, createdByUid: req.context.uid, createdAt, verificationStatus: 'submitted',
+          gpsValidated: data.photoSource === 'camera' && data.locationSource !== 'map_corrected' && assertProjectBoundary(project, data) === 'inside' });
         tx.set(ref, { treeSequence, piaTreeCarbonImpactDirty: true }, { merge: true });
         tx.create(db.collection('partnerPlantingLocations').doc(`${ref.id}_${treeRef.id}`), { ...point, geohash: geohashForLocation([data.latitude, data.longitude]), createdAt });
         return true;
