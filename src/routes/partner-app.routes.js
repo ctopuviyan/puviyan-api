@@ -13,7 +13,7 @@ const { requirePasswordIdentity } = require('../services/sustainability-accounts
 const { createPlantingMonitoring } = require('../services/planting-monitoring.service');
 const { createPlantingPhotoAssessor } = require('../services/planting-photo-assessment.service');
 const { createAccountDeletion } = require('../services/account-deletion.service');
-const { createPiaTreeCarbonImpact, FACTORS, FACTOR_LIBRARY_VERSION } = require('../services/pia-tree-carbon-impact.service');
+const { createPiaTreeCarbonImpact, FACTORS, FACTOR_LIBRARY_VERSION, MODEL_NAME } = require('../services/pia-tree-carbon-impact.service');
 const { createInAppProjectNotifications } = require('../services/in-app-project-notifications.service');
 const { createTreeProjectActions } = require('../services/tree-project-actions.service');
 const { ASSURANCE_ROLES, PARTNER_TYPES, buildWaterBodyProject, queuePartnerNotifications, saveProjectRelations, selectedPartner } = require('../services/water-body-project');
@@ -561,6 +561,7 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
   router.get('/tree-species', wrap(async (_req, res) => {
     res.set('Cache-Control', 'private, max-age=3600, stale-while-revalidate=86400');
     res.json({
+      model: MODEL_NAME,
       factorVersion: FACTOR_LIBRARY_VERSION,
       species: FACTORS.map((factor) => ({
         id: factor.id,
@@ -570,7 +571,6 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
         originStatusIndia: factor.originNativeSpecies,
         lifetimeTco2ePerTree: factor.lifetimeTonnes,
         annualizedKgCo2ePerTreePerYear: factor.annualKg,
-        confidence: factor.confidence,
       })),
     });
   }));

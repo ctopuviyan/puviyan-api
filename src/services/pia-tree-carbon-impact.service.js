@@ -3,10 +3,11 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { parse } = require("csv-parse/sync");
 
-const FACTOR_LIBRARY_VERSION = "PIA-TREE-CARBON-FACTORS-V2";
-const METHODOLOGY_VERSION = "modelled_linear_allocation_v2_provisional_survival";
+const MODEL_NAME = "PIA Tree Carbon Model v1.0";
+const FACTOR_LIBRARY_VERSION = "PIA-TREE-CARBON-FACTORS-V1";
+const METHODOLOGY_VERSION = "modelled_linear_allocation_v1_provisional_survival";
 const FACTOR_SOURCE =
-  "TreePlantingCO2e_IamPuviyanOrg_PIA.csv; product-provided planning factors and source notes (not verified credits).";
+  "TreePlantingCO2e_IamPuviyanOrg_PIA_V1.0.csv; modelled planning factors (not verified credits).";
 const CREDITING_PERIOD_YEARS = 20;
 const DAYS_PER_YEAR = 365.25;
 const CREDITING_PERIOD_DAYS = CREDITING_PERIOD_YEARS * DAYS_PER_YEAR;
@@ -43,28 +44,27 @@ const FACTORS = factorRows
       aliases: [...new Set(aliases.filter(Boolean))],
       originNativeSpecies: String(row["Origin status (India)"] || "").trim() || "Unclassified",
       nativeStatus: String(row["Origin status (India)"] || "").trim() || "Unclassified",
-      lifetimeTonnes: numericValue(row["Lifetime (20 yr)"].match(/[\d.]+/)?.[0]),
-      annualKg: numericValue(row["Annual value"].match(/[\d.]+/)?.[0]),
-      source: String(row["Source / basis"] || "").trim() || FACTOR_SOURCE,
-      confidence: /high confidence/i.test(row["Source / basis"] || "")
-        ? "High"
-        : /medium confidence/i.test(row["Source / basis"] || "")
-          ? "Medium"
-          : "Low",
+      lifetimeTonnes: numericValue(row["Lifetime factor (tCO2e per tree, 20 years)"]),
+      annualKg: numericValue(row["Annual value (kg CO2e per tree per year)"]),
+      source: String(row["Source"] || "").trim() || FACTOR_SOURCE,
+      confidence: String(row["Confidence (internal only)"] || "").trim() || null,
     };
   });
+const fallbackRow = factorRows.find(row => row["Factor ID"] === "GLOBAL-TREE-FALLBACK-V1");
+if (!fallbackRow) throw new Error("PIA factor file must include the global fallback.");
 const FALLBACK = {
-  id: "GLOBAL-TREE-FALLBACK-V1",
-  species: "Global fallback",
+  id: fallbackRow["Factor ID"],
+  species: fallbackRow.Species,
   scientificName: null,
   aliases: [],
-  originNativeSpecies: "Unclassified",
-  nativeStatus: "Unclassified",
-  lifetimeTonnes: 0.3,
-  annualKg: 15,
-  confidence: "Low",
-  source: FACTOR_SOURCE,
+  originNativeSpecies: fallbackRow["Origin status (India)"] || "Unclassified",
+  nativeStatus: fallbackRow["Origin status (India)"] || "Unclassified",
+  lifetimeTonnes: numericValue(fallbackRow["Lifetime factor (tCO2e per tree, 20 years)"]),
+  annualKg: numericValue(fallbackRow["Annual value (kg CO2e per tree per year)"]),
+  confidence: fallbackRow["Confidence (internal only)"] || null,
+  source: fallbackRow.Source || FACTOR_SOURCE,
 };
+
 const TERMINAL_STAGES = new Set(["dead", "missing", "harvested", "removed"]);
 const round = (value, digits = 6) => Number(value.toFixed(digits));
 const normalized = (value) =>
@@ -144,7 +144,6 @@ function makeSummary(projectId, records, calculatedAt) {
       annualizedKgCo2ePerSurvivingTreePerYear: factor.annualKg,
       originNativeSpecies: factor.originNativeSpecies,
       originStatusIndia: factor.originNativeSpecies,
-      confidence: factor.confidence,
       source: factor.source || FACTOR_SOURCE,
       plantedCount,
       verifiedSurvivingCount: validSurvival ? surviving : null,
@@ -172,7 +171,6 @@ function makeSummary(projectId, records, calculatedAt) {
         factorId: factor.id,
         factorVersion: FACTOR_LIBRARY_VERSION,
         source: factor.source || FACTOR_SOURCE,
-        confidence: factor.confidence,
         lifetimeTonnesPerSurvivingTree: factor.lifetimeTonnes,
         annualizedKgPerSurvivingTreePerYear: factor.annualKg,
         plantedCount: 0,
@@ -231,6 +229,7 @@ function makeSummary(projectId, records, calculatedAt) {
     .sort((a, b) => a.species.localeCompare(b.species));
   const summary = {
     service: "PIA Tree Carbon Impact",
+    model: MODEL_NAME,
     methodology: METHODOLOGY_VERSION,
     factorVersion: FACTOR_LIBRARY_VERSION,
     factorSource: FACTOR_SOURCE,
@@ -385,6 +384,7 @@ function createPiaTreeCarbonImpact({ db, now = () => new Date() }) {
     const calculationTimestamp = now().toISOString();
     const summary = {
       service: "PIA Tree Carbon Impact",
+      model: MODEL_NAME,
       methodology: METHODOLOGY_VERSION,
       factorVersion: FACTOR_LIBRARY_VERSION,
       factorSource: FACTOR_SOURCE,
@@ -416,6 +416,7 @@ function createPiaTreeCarbonImpact({ db, now = () => new Date() }) {
 }
 
 module.exports = {
+  MODEL_NAME,
   FACTOR_LIBRARY_VERSION,
   FACTOR_SOURCE,
   CREDITING_PERIOD_YEARS,
