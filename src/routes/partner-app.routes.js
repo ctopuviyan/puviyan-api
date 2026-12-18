@@ -16,7 +16,7 @@ const { createAccountDeletion } = require('../services/account-deletion.service'
 const { createPiaTreeCarbonImpact, FACTORS, FACTOR_LIBRARY_VERSION, MODEL_NAME } = require('../services/pia-tree-carbon-impact.service');
 const { createInAppProjectNotifications } = require('../services/in-app-project-notifications.service');
 const { createTreeProjectActions } = require('../services/tree-project-actions.service');
-const { ASSURANCE_ROLES, PARTNER_TYPES, buildWaterBodyProject, queuePartnerNotifications, saveProjectRelations, selectedPartner } = require('../services/water-body-project');
+const { isImplementationOrganisation, organisationPartnerPrefix, ASSURANCE_ROLES, PARTNER_TYPES, buildWaterBodyProject, queuePartnerNotifications, saveProjectRelations, selectedPartner } = require('../services/water-body-project');
 const waterOutcomeMasters = require('../services/water-body-outcomes');
 const { geohashForLocation } = require('geofire-common');
 
@@ -27,6 +27,7 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
   router.use('/v2', apiLimiter, createSustainabilityRouter({db,consumerDb,auth,options:sustainabilityOptions, getBucket, logger}));
   const wrap = fn => (req, res, next) => Promise.resolve(fn(req, res)).catch(next);
   const projects = db.collection('partnerProjects');
+  const pricing = require('../services/tree-project-pricing.service').createTreePricing(db);
   const management = createPartnerManagement({ db, auth, ...managementOptions });
   const assess = monitoringOptions.assess || createPlantingPhotoAssessor({ db });
   const monitoring = createPlantingMonitoring({ db, getBucket, logger, ...monitoringOptions, assess });
@@ -141,10 +142,11 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
         const isProjectPartnerLookup = req.path === '/project-partners' && req.method === 'GET';
         const isProjectNotifications = req.path === '/project-notifications' && req.method === 'GET';
         const isTreeSpecies = req.path === '/tree-species' && req.method === 'GET';
+        const isTreePrice = req.path === '/tree-project-price' && req.method === 'GET';
         const isWaterBodyMasterRead = req.path === '/water-body/masters' && req.method === 'GET';
         const isMapTilesToken = req.path === '/maps/tiles/token' && req.method === 'GET';
         const isMapPreview = /^\/projects\/[^/]+\/report\/map$/.test(req.path) && req.method === 'GET';
-        if ((!/^\/(projects(?:\/|$)|me$|account$)/.test(req.path) && !isProjectPartnerLookup && !isProjectNotifications && !isTreeSpecies && !isWaterBodyMasterRead && !isMapTilesToken && !isMapPreview) || (req.path === '/account' && !['GET', 'DELETE'].includes(req.method))) fail(403,'Use the sustainability v2 account and member APIs.');
+        if ((!/^\/(projects(?:\/|$)|me$|account$)/.test(req.path) && !isProjectPartnerLookup && !isProjectNotifications && !isTreeSpecies && !isTreePrice && !isWaterBodyMasterRead && !isMapTilesToken && !isMapPreview) || (req.path === '/account' && !['GET', 'DELETE'].includes(req.method))) fail(403,'Use the sustainability v2 account and member APIs.');
         if (req.method === 'POST' && /\/trees$/.test(req.path)) fail(410,'Update the app to submit planting evidence with a capture session.');
       }
       next();
@@ -522,6 +524,10 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
     impact.summary.totalActions = actionCounts.reduce((total, count) => total + count, 0);
     res.json(impact);
   }));
+  router.get('/tree-project-price', wrap(async (req, res) => {
+    const quote = await pricing.quote(Number(req.query.treeGoal));
+    res.set('Cache-Control', 'private, no-store').json(quote);
+  }));
   router.get('/projects', wrap(async (req, res) => {
     const c = req.context;
     const requestedOrgId = req.query.orgId || null;
@@ -546,6 +552,16 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
   router.get('/project-partners', wrap(async (req, res) => {
     const type = req.query.type;
     if (!PARTNER_TYPES.has(type)) fail(400, 'Choose implementation, supporting, assurance or managed service partner type.');
+    if (type === 'implementation') {
+      const organisations = await db.collection('organizations').get();
+      const partners = await Promise.all(organisations.docs
+        .filter(doc => isImplementationOrganisation(doc.data()) && /^[a-zA-Z0-9_-]{1,123}$/.test(doc.id))
+        .map(async doc => ({ id: organisationPartnerPrefix + doc.id, name: doc.data().name || doc.id,
+          description: 'Implementation and support', partnerType: type, orgId: doc.id,
+          logoUrl: await resolvedLogoUrl(doc.data()) })));
+      partners.sort((a, b) => a.name.localeCompare(b.name));
+      return res.set('Cache-Control', 'private, max-age=300, stale-while-revalidate=3600').json({ partners });
+    }
     const directory = db.collection('partnerDirectory');
     const [singleType, multipleTypes] = await Promise.all([
       directory.where('partnerType', '==', type).limit(500).get(),
@@ -618,6 +634,14 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
       if (req.body.scope !== 'plant_trees') fail(400, 'Tree goals are only available for Plant Trees projects.');
       treeGoal = Number(req.body.treeGoal);
       if (!Number.isInteger(treeGoal) || treeGoal < 1 || treeGoal > 10000000) fail(400, 'Enter a tree goal between 1 and 10,000,000.');
+    }
+    const priceSummary = treeGoal ? await pricing.quote(treeGoal) : null;
+    if (req.body.priceAgreement != null) {
+      if (req.body.priceAgreement !== true || !priceSummary ||
+          req.body.priceRevision !== priceSummary.revision)
+        fail(409, 'Project pricing changed. Review the price summary again.');
+      priceSummary.agreedAt = new Date().toISOString();
+      priceSummary.agreedByUid = c.uid;
     }
     const boundary = projectBoundary(req.body.boundary);
     let totalArea = null;
@@ -715,8 +739,8 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
     }
     const isCsr = req.body.isCsr ?? false;
     if (typeof isCsr !== 'boolean') fail(400, 'CSR selection must be Yes or No.');
-    const csrFinancialYear = isCsr ? req.body.csrFinancialYear : null;
-    if (isCsr && (typeof csrFinancialYear !== 'string' || !/^\d{4}-\d{2}$/.test(csrFinancialYear))) {
+    const csrFinancialYear = isCsr ? (req.body.csrFinancialYear ?? null) : null;
+    if (isCsr && csrFinancialYear != null && (typeof csrFinancialYear !== 'string' || !/^\d{4}-\d{2}$/.test(csrFinancialYear))) {
       fail(400, 'Choose a valid CSR financial year.');
     }
     let csrBudget = null;
@@ -791,6 +815,9 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
       verificationAssistance,
       assurancePartners: assurancePartners.map(({ partnerOrgId, ...partner }) => partner),
       isCsr,
+      ...(priceSummary ? { priceSummary } : {}),
+      ...(isCsr && req.body.scheduleVIIItem ? { scheduleVIIItem: text(req.body.scheduleVIIItem, 'Schedule VII item', 150) } : {}),
+      ...(isCsr && req.body.implementerCsr1Number ? { implementerCsr1Number: text(req.body.implementerCsr1Number, 'CSR-1 number', 100) } : {}),
       csrFinancialYear,
       csrBudget,
       orgId, departmentId, createdByUid: c.uid, createdAt: timestamp, status: 'active',
@@ -1250,6 +1277,48 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
     if (!letter?.storagePath?.startsWith(prefix)) fail(404, 'Permission letter not found.');
     const [url] = await getBucket().file(letter.storagePath).getSignedUrl({ action: 'read', expires: Date.now() + 5 * 60 * 1000 });
     res.set('Cache-Control', 'private, no-store').json({ url, uploadedAt: letter.uploadedAt });
+  }));
+  // Gallery photos are private sharing images and are excluded from report evidence.
+  router.get('/projects/:id/gallery', wrap(async (req, res) => {
+    const { ref, project } = await loadProject(req);
+    if (project.scope !== 'plant_trees') fail(400, 'Gallery belongs to Plant Trees projects.');
+    const collection = ref.collection('siteGallery');
+    const pageSize = req.query.limit === '3' ? 3 : 50;
+    let query = collection.orderBy('createdAt', 'desc').limit(pageSize + 1);
+    if (req.query.cursor) {
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(req.query.cursor)) fail(400, 'Invalid gallery cursor.');
+      const cursor = await collection.doc(req.query.cursor).get();
+      if (!cursor.exists) fail(400, 'Gallery cursor not found.');
+      query = query.startAfter(cursor);
+    }
+    const snapshot = await query.get();
+    const docs = snapshot.docs.slice(0, pageSize);
+    const prefix = `partner-projects/${project.orgId}/${ref.id}/gallery/`;
+    const photos = await Promise.all(docs.map(async doc => {
+      const data = doc.data();
+      if (!data.storagePath?.startsWith(prefix)) return null;
+      const [url] = await getBucket().file(data.storagePath).getSignedUrl({ action: 'read', expires: Date.now() + 15 * 60 * 1000 });
+      return { id: doc.id, url, createdAt: data.createdAt };
+    }));
+    res.set('Cache-Control', 'private, no-store').json({ photos: photos.filter(Boolean), nextCursor: snapshot.size > pageSize ? docs[docs.length - 1].id : null });
+  }));
+  router.post('/projects/:id/gallery', permissionAccess, permissionLetterUpload.single('file'), wrap(async (req, res) => {
+    const { ref, project } = req.permissionProject;
+    if (!req.file) fail(400, 'Choose a photo.');
+    const contentType = imageType(req.file.buffer);
+    const bytes = await sharp(req.file.buffer, { limitInputPixels: 40000000 }).rotate().resize({ width: 2400, height: 2400, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 85 }).toBuffer();
+    const id = crypto.randomUUID();
+    const storagePath = `partner-projects/${project.orgId}/${ref.id}/gallery/${id}.jpg`;
+    const file = getBucket().file(storagePath);
+    await file.save(bytes, { resumable: false, contentType: 'image/jpeg', metadata: { cacheControl: 'private, max-age=604800, immutable' } });
+    const photoRef = ref.collection('siteGallery').doc(id);
+    try {
+      await photoRef.create({ storagePath, createdAt: new Date().toISOString(), createdByUid: req.context.uid });
+    } catch (error) {
+      const existing = await photoRef.get();
+      if (!existing.exists) { await file.delete({ ignoreNotFound: true }).catch(() => logger.error('Gallery orphan cleanup failed')); throw error; }
+    }
+    res.status(201).json({ id, uploaded: true });
   }));
   const treeActionUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 15 * 1024 * 1024, files: 1, fields: 3, fieldSize: 2048 } });
   router.get('/projects/:id/tree-actions', wrap(async (req, res) => {

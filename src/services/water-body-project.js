@@ -48,6 +48,17 @@ function calendarDate(value, label, required) {
   return value;
 }
 
+// Onboarded sustainability organisations opt into implementation through
+// their service category. Prefix their selection IDs to distinguish them from
+// legacy partnerDirectory documents.
+function isImplementationOrganisation(org) {
+  const roles = [org?.accountType, ...(Array.isArray(org?.accountTypes) ? org.accountTypes : [])];
+  const services = [org?.serviceType, ...(Array.isArray(org?.serviceTypes) ? org.serviceTypes : [])];
+  return org?.status === 'active' && roles.includes('sustainability_service_provider') &&
+    services.includes('Implementation and support');
+}
+const organisationPartnerPrefix = 'orgp_';
+
 async function selectedPartner(db, id, type, required) {
   if (id == null || id === '') {
     const labels = {
@@ -61,6 +72,16 @@ async function selectedPartner(db, id, type, required) {
   }
   if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) {
     fail(400, 'Choose a valid project partner.');
+  }
+  if (id.startsWith(organisationPartnerPrefix)) {
+    const orgId = id.slice(organisationPartnerPrefix.length);
+    if (type !== 'implementation' || !/^[a-zA-Z0-9_-]{1,123}$/.test(orgId)) fail(400, 'Choose a valid project partner.');
+    const snapshot = await db.collection('organizations').doc(orgId).get();
+    if (!snapshot.exists || !isImplementationOrganisation(snapshot.data()))
+      fail(400, 'This implementation organisation is no longer available.');
+    const org = snapshot.data();
+    return { partnerId: id, name: org.name || orgId, partnerOrgId: orgId,
+      logoUrl: org.logoUrl || org.logo || org.imageUrl || null, access: 'write', role: type };
   }
   const snapshot = await db.collection('partnerDirectory').doc(id).get();
   if (!snapshot.exists || (snapshot.data().status && snapshot.data().status !== 'active')) {
@@ -313,6 +334,7 @@ async function queuePartnerNotifications(db, projectId, project, partners) {
 }
 
 module.exports = {
+  isImplementationOrganisation, organisationPartnerPrefix,
   AREA_FACTORS,
   ASSURANCE_ROLES,
   OUTCOMES,

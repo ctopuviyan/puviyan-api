@@ -40,6 +40,10 @@ const organizationRoutes = require('./routes/organization.routes');
 const userProfileRoutes = require('./routes/user-profile.routes');
 
 const app = express();
+// Cloud Run terminates requests at Google's frontend. Trust the nearest hop
+// only, so client-supplied entries further left cannot select a rate-limit key.
+// Local development remains directly connected unless explicitly proxied.
+if (process.env.K_SERVICE) app.set('trust proxy', 1);
 const PORT = process.env.PORT || 8080;
 const API_VERSION = process.env.API_VERSION || 'v1';
 const API_SERVICE_SURFACE = process.env.API_SERVICE_SURFACE || 'shared';
