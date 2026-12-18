@@ -86,5 +86,13 @@ gcloud run deploy "$SERVICE_NAME" \
   --timeout 60 \
   --service-account puviyan-partner-api-runtime@puviyan-partner-stage.iam.gserviceaccount.com
 
+# Existing traffic can be pinned to an older revision. Promote the just-built
+# revision explicitly so the untagged staging URL serves the deployment.
+gcloud run services update-traffic "$SERVICE_NAME" \
+  --to-latest \
+  --project "$PROJECT_ID" \
+  --region "$REGION" \
+  --quiet
+
 echo "Partner API staging deployment completed."
 echo "Confirm /health and partner Firebase access before end-to-end app testing."

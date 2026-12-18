@@ -1,6 +1,6 @@
 const crypto = require('node:crypto');
 const { fail } = require('./partner-project-policy');
-const { requirePasswordIdentity, ACTION_OWNER, SERVICE_PROVIDER } = require('./sustainability-accounts.service');
+const { requirePasswordIdentity, ACTION_OWNER, SERVICE_PROVIDER, PROVIDER_SERVICES } = require('./sustainability-accounts.service');
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 const str = (v, label, max, optional = false) => {
   const s = typeof v === 'string' ? v.trim() : '';
@@ -133,7 +133,7 @@ function createAccessRequests({ db, consumerDb = db, auth, notify = require('./e
         const name = org.exists ? org.data().name : str(d.organizationName, 'organization name', 150);
         const accountType = org.exists ? org.data().accountType : type;
         const services = Array.isArray(body.serviceTypes) ? body.serviceTypes : [];
-        if (!org.exists && type === SERVICE_PROVIDER && (!services.length || services.some(x => !['NGO services','ESG services','Environmental services'].includes(x))))
+        if (!org.exists && type === SERVICE_PROVIDER && (!services.length || services.some(x => !PROVIDER_SERVICES.includes(x))))
           fail(400, 'Choose a service category.');
         const key = db.collection('partnerV2InvitationKeys').doc(hash(orgId + ':' + d.email));
         const prior = await tx.get(key);

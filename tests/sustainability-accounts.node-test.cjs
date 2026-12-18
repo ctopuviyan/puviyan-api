@@ -812,3 +812,63 @@ test('password reset requires a verified reset-purpose code and revokes sessions
   assert.deepEqual(f.revoked, ['newbie']);
   await reject(f.v2.resetPassword(reset), 400);
 });
+
+test('new organization profile choices register after verification without legacy form fields', async () => {
+  for (const services of [[], ['Implementation and support'], ['Audit and assurance'], ['Implementation and support', 'Audit and assurance']]) {
+    let code;
+    const f = fixture({ sendEmailOtp: async (message) => { code = message.code; return { success: true }; } });
+    const email = f.who('newbie').email;
+    await f.v2.sendEmailVerificationCode({ email });
+    const { verificationToken } = await f.v2.verifyEmailVerificationCode({ email, code });
+    const result = await f.register('newbie', {
+      firstName: 'Asha', lastName: 'Kumar', organisationName: 'Green Earth Ltd',
+      accountTypes: services.length ? [ACTION_OWNER, SERVICE_PROVIDER] : [ACTION_OWNER],
+      serviceTypes: services, emailVerificationToken: verificationToken,
+    });
+    assert.equal(result.created, true);
+    assert.deepEqual(result.organisation.serviceTypes, services);
+  }
+});
+
+test('an owner can create and switch organizations without losing the original membership', async () => {
+  let code;
+  const f = fixture({ sendEmailOtp: async m => { code = m.code; return { success: true }; } });
+  const email = f.who('newbie').email;
+  await f.v2.sendEmailVerificationCode({ email });
+  const { verificationToken } = await f.v2.verifyEmailVerificationCode({ email, code });
+  const first = await f.register('newbie', { ...input, emailVerificationToken: verificationToken });
+  const second = await f.v2.createOwnOrganisation(f.who('newbie'), {
+    name: 'Second organization', serviceTypes: ['Audit and assurance'], title: 'Lead',
+  });
+  const list = await f.v2.listOwnOrganisations(f.who('newbie'));
+  assert.equal(list.organisations.length, 2);
+  assert.equal((await f.v2.account(f.who('newbie'))).organisation.id, first.organisation.id);
+  await f.v2.switchOrganisation(f.who('newbie'), second.organisation.id);
+  assert.equal((await f.v2.account(f.who('newbie'))).organisation.id, second.organisation.id);
+  await reject(f.v2.switchOrganisation(f.who('newbie'), 'unknown'), 403);
+  await f.v2.switchOrganisation(f.who('newbie'), first.organisation.id);
+  assert.equal((await f.v2.account(f.who('newbie'))).organisation.id, first.organisation.id);
+});
+
+test('ownership transfer requires recent authentication and retains the former owner as admin', async () => {
+  let code;
+  const f = fixture({ sendEmailOtp: async m => { code = m.code; return { success: true }; } });
+  const owner = f.who('newbie');
+  await f.v2.sendEmailVerificationCode({ email: owner.email });
+  const verified = await f.v2.verifyEmailVerificationCode({ email: owner.email, code });
+  await f.register('newbie', { ...input, emailVerificationToken: verified.verificationToken });
+  const other = f.add('teammate');
+  async function accept(invite) {
+    const token = f.token(invite);
+    await f.v2.sendEmailVerificationCode({ email: other.email, invitationToken: token });
+    const v = await f.v2.verifyEmailVerificationCode({ email: other.email, code, invitationToken: token });
+    return f.v2.acceptInvitation(other, { token, emailVerificationToken: v.verificationToken, ...profile });
+  }
+  await accept(await f.v2.invite(owner, { email: other.email, role: 'org_member' }));
+  await reject(f.v2.invite(owner, { email: other.email, role: ACTION_OWNER, retainFormerOwner: true }), 403);
+  const recent = { ...owner, authTime: Date.parse('2026-11-05T12:00:00Z') / 1000 };
+  await accept(await f.v2.invite(recent, { email: other.email, role: ACTION_OWNER, retainFormerOwner: true }));
+  assert.equal((await f.v2.account(owner)).user.role, 'org_admin');
+  assert.equal((await f.v2.account(other)).user.role, ACTION_OWNER);
+  assert.notEqual(f.identities.get('newbie').disabled, true);
+});

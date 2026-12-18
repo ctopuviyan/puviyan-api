@@ -80,7 +80,7 @@ function createSustainabilityRouter({ db, consumerDb, auth, options = {}, getBuc
         : value.role === 'sustainability_service_provider'
         ? 'the sustainability service provider owner.'
         : value.role === 'sustainability_action_owner'
-        ? 'the new sustainability action owner. Accepting this invitation transfers ownership, deactivates the current owner, and disables their Firebase sign-in.'
+        ? value.retainFormerOwner ? 'the new sustainability action owner. Accepting transfers ownership and changes the current owner to Admin.' : 'the new sustainability action owner. Accepting this invitation transfers ownership, deactivates the current owner, and disables their Firebase sign-in.'
         : `an organisation ${({ org_owner: 'owner', org_admin: 'admin', org_member: 'member', org_analyst: 'analyst' })[value.role] || 'member'}`;
       const escape = (value) =>
         String(value).replace(
@@ -209,6 +209,9 @@ function createSustainabilityRouter({ db, consumerDb, auth, options = {}, getBuc
       : await service.adminInviteOwner(req.identity, req.params.id, req.body))));
   router.post('/admin/rewards-mirror/:id', wrap(async (req, res) =>
     res.json(await service.adminSyncRewardsOrganisation(req.identity, req.params.id, req.body))));
+  router.get('/organisations', wrap(async (req, res) => res.json(await service.listOwnOrganisations(req.identity))));
+  router.post('/organisations', wrap(async (req, res) => res.status(201).json(await service.createOwnOrganisation(req.identity, req.body))));
+  router.post('/organisations/:id/switch', wrap(async (req, res) => res.json(await service.switchOrganisation(req.identity, req.params.id))));
   router.get(
     '/account',
     wrap(async (req, res) => res.json(await service.account(req.identity)))
@@ -222,6 +225,8 @@ function createSustainabilityRouter({ db, consumerDb, auth, options = {}, getBuc
   router.patch('/organisation', wrap(async (req, res) =>
     res.json(await service.organisationProfile(req.identity, req.body))
   ));
+  router.post('/organisations/:id/logo', logoUpload.single('logo'), wrap(async (req, res) =>
+    res.json(await service.uploadOrganisationLogo(req.identity, req.file, req.params.id))));
   router.post('/organisation/logo', logoUpload.single('logo'), wrap(async (req, res) =>
     res.json(await service.uploadOrganisationLogo(req.identity, req.file))
   ));
