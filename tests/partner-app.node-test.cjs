@@ -59,6 +59,14 @@ function memoryDb() {
     return {
       id: path.split("/").pop(),
       path,
+      firestore: { batch: () => {
+        const operations = [];
+        return {
+          set: (ref, value, options) => operations.push(() => ref.set(value, options)),
+          delete: ref => operations.push(() => ref.delete()),
+          commit: async () => { for (const operation of operations) await operation(); },
+        };
+      } },
       get: async () => ({
         id: path.split("/").pop(),
         exists: records.has(path),
@@ -95,6 +103,7 @@ function memoryDb() {
           )
           .map(([path, value]) => ({
             id: path.split("/").pop(),
+            ref: doc(path),
             data: () => value,
           })),
       }),
@@ -592,4 +601,34 @@ test('tree pricing quotes require authentication and gallery uploads require wri
     photo.set('file', new Blob([Buffer.from([255, 216, 255])]), 'test.jpg');
     assert.equal((await request('/projects/p1/gallery', 'reader', photo)).status, 403);
     assert.equal((await request('/projects/p1/gallery', 'other', photo)).status, 403);
+  }));
+
+test("tree project edits preserve identity, evidence and existing price", async () =>
+  fixture(async ({ request, db }) => {
+    const original = {
+      ...project, projectCode: "ORG-PRJ00001", treeGoal: 100,
+      startDate: "2026-01-01", endDate: "2031-01-01",
+      outcomes: ["native_tree_cover"], status: "active",
+      priceSummary: { amount: 3000, revision: "old" },
+      landDetails: { permissionLetter: { path: "letter.pdf" } },
+    };
+    db.records.set("partnerProjects/p1", original);
+    const body = {
+      name: "Updated name", locationName: "Chennai", scope: "plant_trees",
+      treeGoal: 100, startDate: "2026-01-01", endDate: "2031-01-01",
+      boundary: { center: { latitude: 13, longitude: 80 }, radiusMeters: 1000 },
+      landDetails: {}, outcomes: ["native_tree_cover"],
+      orgId: "forged", status: "completed",
+    };
+    assert.equal((await request("/projects/p1", "reader", body, "PATCH")).status, 403);
+    const response = await request("/projects/p1", "admin", body, "PATCH");
+    assert.equal(response.status, 200, await response.clone().text());
+    const saved = (await response.json()).project;
+    assert.equal(saved.name, "Updated name");
+    assert.equal(saved.orgId, "org1");
+    assert.equal(saved.projectCode, original.projectCode);
+    assert.equal(saved.status, "active");
+    assert.deepEqual(saved.priceSummary, original.priceSummary);
+    assert.deepEqual(saved.landDetails.permissionLetter, original.landDetails.permissionLetter);
+    assert.equal((await request("/projects/p1", "admin", { ...body, treeGoal: 200 }, "PATCH")).status, 409);
   }));

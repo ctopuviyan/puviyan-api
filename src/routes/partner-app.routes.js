@@ -590,36 +590,7 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
       })),
     });
   }));
-  router.post('/projects', wrap(async (req, res) => {
-    const c = req.context;
-    if (!c.canWrite) fail(403, 'Your approved roles allow viewing only.');
-    const orgId = req.body.orgId || c.orgId;
-    if (orgId !== c.orgId && (!c.collaborations?.[orgId] || !c.providerCanWrite || c.collaborations[orgId] !== 'write')) assertOrg(c, orgId);
-    const org = await db.collection('organizations').doc(orgId).get();
-    if (!org.exists || (org.data().status && org.data().status !== 'active')) fail(400, 'Choose an active organisation.');
-    const departmentId = req.body.departmentId || null;
-    if (c.departmentScoped && !c.departmentIds.includes(departmentId)) fail(403, 'Select one of your assigned departments.');
-    if (departmentId) {
-      if (typeof departmentId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(departmentId)) fail(400, 'Invalid department.');
-      const department = await db.collection('organizations').doc(orgId).collection('departments').doc(departmentId).get();
-      if (!department.exists) fail(400, 'Department not found.');
-    }
-    if (req.body.scope === 'water_body_rejuvenation') {
-      const built = await buildWaterBodyProject(req.body, { db, orgId, uid: c.uid });
-      built.project.actionOwnerOrgName = org.data().name || orgId;
-      built.project.departmentId = departmentId;
-      built.project.projectCode = await allocateProjectCode(orgId);
-      const ref = await projects.add(built.project);
-      await saveProjectRelations(ref, built.project, built.notificationPartners);
-      if (built.project.status === 'baseline_pending') {
-        await queuePartnerNotifications(db, ref.id, built.project, built.notificationPartners);
-        await inAppNotifications.projectCreated({ projectId: ref.id, project: built.project, orgId }).catch((error) => {
-          logger.warn('Project-created notification could not be queued', { projectId: ref.id, error: error.message });
-        });
-      }
-      return res.status(201).json({ project: { id: ref.id, ...built.project } });
-    }
-    if (req.body.scope !== 'plant_trees') fail(400, 'Choose Plant trees or Water Body Rejuvenation.');
+  async function buildTreeProject(req, { orgId, departmentId, org, c, existing = null }) {
     const projectDate = (value, label) => {
       if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) fail(400, `${label} must be a valid calendar date.`);
       const parsed = new Date(`${value}T00:00:00.000Z`);
@@ -635,8 +606,10 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
       treeGoal = Number(req.body.treeGoal);
       if (!Number.isInteger(treeGoal) || treeGoal < 1 || treeGoal > 10000000) fail(400, 'Enter a tree goal between 1 and 10,000,000.');
     }
-    const priceSummary = treeGoal ? await pricing.quote(treeGoal) : null;
-    if (req.body.priceAgreement != null) {
+    const goalChanged = existing && treeGoal !== Number(existing.treeGoal);
+    const priceSummary = existing && !goalChanged ? existing.priceSummary : treeGoal ? await pricing.quote(treeGoal) : null;
+    if (goalChanged && req.body.priceAgreement !== true) fail(409, 'Review the updated project price.');
+    if ((!existing && req.body.priceAgreement != null) || goalChanged) {
       if (req.body.priceAgreement !== true || !priceSummary ||
           req.body.priceRevision !== priceSummary.revision)
         fail(409, 'Project pricing changed. Review the price summary again.');
@@ -709,7 +682,7 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
       'watershed_health',
       'community_benefits',
     ]);
-    const outcomes = req.body.outcomes === undefined ? [] : req.body.outcomes;
+    const outcomes = existing ? (existing.outcomes || []) : req.body.outcomes === undefined ? [] : req.body.outcomes;
     if (!Array.isArray(outcomes) || outcomes.some(id => typeof id !== 'string' || !treeOutcomeIds.has(id))) {
       fail(400, 'Choose valid outcomes for this tree planting project.');
     }
@@ -821,10 +794,43 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
       csrFinancialYear,
       csrBudget,
       orgId, departmentId, createdByUid: c.uid, createdAt: timestamp, status: 'active',
-      projectCode: await allocateProjectCode(orgId),
       updatedAt: timestamp,
       ...(boundary ? { boundary } : {}),
     };
+    return { project, notificationPartners };
+  }
+  router.post('/projects', wrap(async (req, res) => {
+    const c = req.context;
+    if (!c.canWrite) fail(403, 'Your approved roles allow viewing only.');
+    const orgId = req.body.orgId || c.orgId;
+    if (orgId !== c.orgId && (!c.collaborations?.[orgId] || !c.providerCanWrite || c.collaborations[orgId] !== 'write')) assertOrg(c, orgId);
+    const org = await db.collection('organizations').doc(orgId).get();
+    if (!org.exists || (org.data().status && org.data().status !== 'active')) fail(400, 'Choose an active organisation.');
+    const departmentId = req.body.departmentId || null;
+    if (c.departmentScoped && !c.departmentIds.includes(departmentId)) fail(403, 'Select one of your assigned departments.');
+    if (departmentId) {
+      if (typeof departmentId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(departmentId)) fail(400, 'Invalid department.');
+      const department = await db.collection('organizations').doc(orgId).collection('departments').doc(departmentId).get();
+      if (!department.exists) fail(400, 'Department not found.');
+    }
+    if (req.body.scope === 'water_body_rejuvenation') {
+      const built = await buildWaterBodyProject(req.body, { db, orgId, uid: c.uid });
+      built.project.actionOwnerOrgName = org.data().name || orgId;
+      built.project.departmentId = departmentId;
+      built.project.projectCode = await allocateProjectCode(orgId);
+      const ref = await projects.add(built.project);
+      await saveProjectRelations(ref, built.project, built.notificationPartners);
+      if (built.project.status === 'baseline_pending') {
+        await queuePartnerNotifications(db, ref.id, built.project, built.notificationPartners);
+        await inAppNotifications.projectCreated({ projectId: ref.id, project: built.project, orgId }).catch((error) => {
+          logger.warn('Project-created notification could not be queued', { projectId: ref.id, error: error.message });
+        });
+      }
+      return res.status(201).json({ project: { id: ref.id, ...built.project } });
+    }
+    if (req.body.scope !== 'plant_trees') fail(400, 'Choose Plant trees or Water Body Rejuvenation.');
+    const { project, notificationPartners } = await buildTreeProject(req, { orgId, departmentId, org, c });
+    project.projectCode = await allocateProjectCode(orgId);
     const ref = await projects.add(project);
     await saveProjectRelations(ref, project, notificationPartners);
     await queuePartnerNotifications(db, ref.id, project, notificationPartners);
@@ -835,7 +841,41 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
   }));
   router.patch('/projects/:id', wrap(async (req, res) => {
     const { ref, project: current } = await loadProject(req, true);
-    if (current.scope !== 'water_body_rejuvenation') fail(400, 'Use the water body project update flow for this project.');
+    if (current.scope === 'plant_trees') {
+      const org = await db.collection('organizations').doc(current.orgId).get();
+      if (!org.exists) fail(404, 'Action owner organisation not found.');
+      const { project: fields, notificationPartners } = await buildTreeProject(req, {
+        orgId: current.orgId, departmentId: current.departmentId || null, org, c: req.context, existing: current,
+      });
+      // Keep the original identity, lifecycle, pricing agreement and evidence.
+      const editable = ['name', 'description', 'landDetails', 'locationName', 'startDate', 'endDate',
+        'treeGoal', 'totalArea', 'monitoringPeriodYears', 'monitoringFrequency', 'droneSurveyEnabled',
+        'plantingSitePreparation', 'outcomes', 'implementationPartnerId', 'implementationPartnerName',
+        'implementationPartners', 'supportingPartnerIds', 'supportingPartners', 'managedServicePartnerId',
+        'managedServicePartnerName', 'verificationAssistance', 'assurancePartners', 'isCsr',
+        'scheduleVIIItem', 'implementerCsr1Number', 'csrFinancialYear', 'csrBudget', 'boundary'];
+      const changes = Object.fromEntries(editable.map(key => [key, fields[key] ?? null]));
+      if (Number(fields.treeGoal) !== Number(current.treeGoal)) changes.priceSummary = fields.priceSummary;
+      if (current.landDetails?.permissionLetter) {
+        changes.landDetails = { ...(changes.landDetails || {}), permissionLetter: current.landDetails.permissionLetter };
+      }
+      const changedFields = editable.filter(key => JSON.stringify(current[key] ?? null) !== JSON.stringify(changes[key]));
+      const updatedAt = new Date().toISOString();
+      await ref.update({ ...changes, updatedAt });
+      if (changedFields.length) await ref.collection('auditLog').add({
+        eventType: 'project.updated', actorUid: req.context.uid, changedFields, createdAt: updatedAt,
+      });
+      // Retain access granted explicitly to existing partner assignments.
+      const previousPartners = await ref.collection('partners').get();
+      const previousAccess = new Map(previousPartners.docs.map(doc => [doc.id, doc.data().access]));
+      const retainedPartners = notificationPartners.map(partner => {
+        const access = previousAccess.get(`${partner.partnerType || partner.role || 'supporting'}_${partner.partnerId}`);
+        return access ? { ...partner, access } : partner;
+      });
+      await saveProjectRelations(ref, { ...current, ...changes, updatedAt }, retainedPartners);
+      return res.json({ project: { id: ref.id, ...current, ...changes, updatedAt } });
+    }
+    if (current.scope !== 'water_body_rejuvenation') fail(400, 'Unsupported project type.');
     const org = await db.collection('organizations').doc(current.orgId).get();
     if (!org.exists) fail(404, 'Action owner organisation not found.');
     const built = await buildWaterBodyProject(req.body, { db, orgId: current.orgId, uid: req.context.uid, existing: current });
