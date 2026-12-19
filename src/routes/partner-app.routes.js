@@ -16,7 +16,7 @@ const { createAccountDeletion } = require('../services/account-deletion.service'
 const { createPiaTreeCarbonImpact, FACTORS, FACTOR_LIBRARY_VERSION, MODEL_NAME } = require('../services/pia-tree-carbon-impact.service');
 const { createInAppProjectNotifications } = require('../services/in-app-project-notifications.service');
 const { createTreeProjectActions } = require('../services/tree-project-actions.service');
-const { isImplementationOrganisation, organisationPartnerPrefix, ASSURANCE_ROLES, PARTNER_TYPES, buildWaterBodyProject, queuePartnerNotifications, saveProjectRelations, selectedPartner } = require('../services/water-body-project');
+const { isImplementationOrganisation, isServiceProviderOrganisation, organisationPartnerPrefix, ASSURANCE_ROLES, PARTNER_TYPES, buildWaterBodyProject, queuePartnerNotifications, saveProjectRelations, selectedPartner } = require('../services/water-body-project');
 const waterOutcomeMasters = require('../services/water-body-outcomes');
 const { geohashForLocation } = require('geofire-common');
 
@@ -363,9 +363,9 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
     const relations = !isOwner && c.orgId
       ? (await ref.collection('partners').where('partnerOrgId', '==', c.orgId).limit(20).get()).docs.map(d => d.data())
       : [];
-    const canEdit = c.canWrite && (isOwner || (collaborationAccess === 'write' && c.providerCanWrite) || relations.some(r => r.partnerType === 'implementation' && r.access === 'write'));
+    const canEdit = c.canWrite && (isOwner || (collaborationAccess === 'write' && c.providerCanWrite) || relations.some(r => ['implementation', 'supporting'].includes(r.partnerType) && r.access === 'write'));
     const canVerify = c.canWrite && (c.superAdmin || relations.some(r => r.partnerType === 'assurance' || r.role === 'assurance'));
-    if (permission === 'edit' && !canEdit) fail(403, 'Only the action owner or write-enabled implementation partner can update outcome data.');
+    if (permission === 'edit' && !canEdit) fail(403, 'Only the action owner or a write-enabled project partner can update outcome data.');
     if (permission === 'verify' && !canVerify) fail(403, 'Only an Assurance Partner can verify or flag readings.');
     return { ref, project, canEdit, canVerify };
   }
@@ -539,7 +539,7 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
     if (!c.superAdmin && c.orgId && (!requestedOrgId || requestedOrgId === c.orgId)) {
       const partnerRelations = await db.collectionGroup('partners').where('partnerOrgId', '==', c.orgId).limit(500).get();
       assignedProjects = await Promise.all(partnerRelations.docs
-        .filter(doc => ['implementation', 'supporting', 'assurance'].includes(doc.data().partnerType))
+        .filter(doc => ['implementation', 'supporting', 'assurance', 'managed_service'].includes(doc.data().partnerType))
         .map(doc => doc.ref.parent.parent)
         .filter(Boolean)
         .map(projectRef => projectRef.get()));
@@ -552,12 +552,12 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
   router.get('/project-partners', wrap(async (req, res) => {
     const type = req.query.type;
     if (!PARTNER_TYPES.has(type)) fail(400, 'Choose implementation, supporting, assurance or managed service partner type.');
-    if (type === 'implementation') {
+    if (['implementation', 'supporting', 'managed_service'].includes(type)) {
       const organisations = await db.collection('organizations').get();
       const partners = await Promise.all(organisations.docs
-        .filter(doc => isImplementationOrganisation(doc.data()) && /^[a-zA-Z0-9_-]{1,123}$/.test(doc.id))
+        .filter(doc => (type === 'managed_service' ? isServiceProviderOrganisation(doc.data()) : isImplementationOrganisation(doc.data())) && /^[a-zA-Z0-9_-]{1,123}$/.test(doc.id))
         .map(async doc => ({ id: organisationPartnerPrefix + doc.id, name: doc.data().name || doc.id,
-          description: 'Implementation and support', partnerType: type, orgId: doc.id,
+          description: (doc.data().serviceTypes || [doc.data().serviceType]).filter(Boolean).join(', '), partnerType: type, orgId: doc.id,
           logoUrl: await resolvedLogoUrl(doc.data()) })));
       partners.sort((a, b) => a.name.localeCompare(b.name));
       return res.set('Cache-Control', 'private, max-age=300, stale-while-revalidate=3600').json({ partners });
@@ -1158,19 +1158,26 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
     }
     const hydratePartner = async (item) => {
       const partner = { ...item };
-      let orgId = partner.partnerOrgId || partner.orgId || partner.organizationId || null;
-      if (partner.partnerId) {
+      let orgId = partner.partnerOrgId || partner.orgId || partner.organizationId ||
+        (partner.partnerId?.startsWith(organisationPartnerPrefix) ? partner.partnerId.slice(organisationPartnerPrefix.length) : null);
+      let directoryData = {};
+      if (partner.partnerId && !partner.partnerId.startsWith(organisationPartnerPrefix)) {
         const directoryEntry = await db.collection('partnerDirectory').doc(partner.partnerId).get();
-        const directoryData = directoryEntry.exists ? directoryEntry.data() : {};
+        directoryData = directoryEntry.exists ? directoryEntry.data() : {};
         orgId = orgId || directoryData.orgId || directoryData.organizationId || null;
-        partner.logoUrl = await resolvedLogoUrl(directoryData) || partner.logoUrl || null;
       }
-      if (!partner.logoUrl && orgId) {
+      if (orgId) {
         const orgEntry = orgId === project.orgId
           ? projectOrgSnapshot
           : await db.collection('organizations').doc(orgId).get();
-        partner.logoUrl = await resolvedLogoUrl(orgEntry?.data());
+        const org = orgEntry?.data();
+        if (org) {
+          partner.partnerOrgId = orgId;
+          partner.name = org.name || org.organizationName || partner.name;
+          partner.logoUrl = await resolvedLogoUrl(org) || partner.logoUrl || null;
+        }
       }
+      partner.logoUrl ||= await resolvedLogoUrl(directoryData) || null;
       return partner;
     };
     const implementationPartners = await Promise.all(
@@ -1191,6 +1198,8 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
       ...project,
       actionOwnerOrgName: projectOrg.name || projectOrg.organizationName || project.actionOwnerOrgName || project.orgId || '',
       actionOwnerOrgLogoUrl: await resolvedLogoUrl(projectOrg),
+      managedServicePartnerName: managedServicePartner?.name || project.managedServicePartnerName || null,
+      managedServicePartner: managedServicePartner || null,
       managedServicePartnerLogoUrl: managedServicePartner?.logoUrl || null,
       ...(creatorName ? { createdByName: creatorName } : {}),
       ...(creatorOrganisationName ? { createdByOrganisationName: creatorOrganisationName } : {}),

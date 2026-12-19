@@ -52,6 +52,25 @@ function createPlantingMonitoring({
         "Gemini could not clearly confirm a plant in this photo. Take a closer, well-lit photo with the plant clearly visible, then submit again.",
       );
   }
+  // Partner assignments are scoped to this project only. Recheck the relation
+  // inside transactions before accepting a write.
+  async function assertPlantingProject(context, projectRef, snapshot, write = false, tx = null) {
+    const project = snapshot.exists ? snapshot.data() : null;
+    if (!project || context.superAdmin || context.orgId === project.orgId ||
+        context.collaborations?.[project.orgId] || !context.orgId) {
+      assertProject(context, project, write);
+      return;
+    }
+    const query = projectRef.collection("partners").where("partnerOrgId", "==", context.orgId).limit(20);
+    const matches = tx ? await tx.get(query) : await query.get();
+    const relations = matches.docs.map(doc => doc.data())
+      .filter(r => ["implementation", "supporting", "assurance", "managed_service"].includes(r.partnerType));
+    if (!relations.length) fail(403, "This organisation is outside your access.");
+    if (write && !relations.some(r => r.access === "write" && ["implementation", "supporting", "managed_service"].includes(r.partnerType))) {
+      fail(403, "This partner has view-only access to the project.");
+    }
+    assertProject({ ...context, collaborations: { ...context.collaborations, [project.orgId]: write ? "write" : "read_only" }, providerCanWrite: true }, project, write);
+  }
   async function actor(tx, context, projectRef, write = false, review = false) {
     const [user, project] = await Promise.all([
       tx.get(db.collection("partnerUsers").doc(context.uid)),
@@ -62,7 +81,7 @@ function createPlantingMonitoring({
       user.exists ? user.data() : null,
       context.collaborations || {},
     );
-    assertProject(c, project.exists ? project.data() : null, write);
+    await assertPlantingProject(c, projectRef, project, write, tx);
     if (project.data().scope !== "plant_trees")
       fail(400, "Planting records belong to Plant Trees projects.");
     if (review && !canReview(c))
@@ -416,7 +435,7 @@ function createPlantingMonitoring({
         JSON.stringify(data) + photos.map((p) => p.sha256).join(":"),
       );
       const initial = await projectRef.get();
-      assertProject(context, initial.exists ? initial.data() : null, true);
+      await assertPlantingProject(context, projectRef, initial, true);
       if (initial.data().scope !== "plant_trees")
         fail(400, "Choose a Plant Trees project.");
       const assessmentBaseline = {
@@ -603,7 +622,7 @@ function createPlantingMonitoring({
     async detail(context, projectId, treeId) {
       const projectRef = projects.doc(id(projectId)),
         p = await projectRef.get();
-      assertProject(context, p.exists ? p.data() : null);
+      await assertPlantingProject(context, projectRef, p);
       const ref = projectRef.collection("trees").doc(id(treeId)),
         tree = await ref.get();
       if (!tree.exists) fail(404, "Planting not found.");
@@ -684,7 +703,7 @@ function createPlantingMonitoring({
         JSON.stringify(data) + photos.map((p) => p.sha256).join(":"),
       );
       const p = await projectRef.get();
-      assertProject(context, p.exists ? p.data() : null, true);
+      await assertPlantingProject(context, projectRef, p, true);
       const assessmentBaseline = {
         kind: initial.data().kind || "tree",
         stage: data.stage,
@@ -1057,8 +1076,8 @@ function createPlantingMonitoring({
       });
     },
     async nearby(context, projectId, query) {
-      const p = await projects.doc(id(projectId)).get();
-      assertProject(context, p.exists ? p.data() : null);
+      const projectRef = projects.doc(id(projectId)), p = await projectRef.get();
+      await assertPlantingProject(context, projectRef, p);
       const point = {
           latitude: number(Number(query.latitude), "latitude", -90, 90),
           longitude: number(Number(query.longitude), "longitude", -180, 180),
@@ -1117,7 +1136,7 @@ function createPlantingMonitoring({
       if (Date.parse(capturedAt) > now().getTime() + 5 * 60000)
         fail(400, "Source images cannot be dated in the future.");
       const p = await projectRef.get();
-      assertProject(context, p.exists ? p.data() : null, true);
+      await assertPlantingProject(context, projectRef, p, true);
       const project = p.data();
       let bbox = body.bbox;
       if (bbox == null && body.source === "drone") {
@@ -1243,7 +1262,7 @@ function createPlantingMonitoring({
     async remoteList(context, projectId) {
       const projectRef = projects.doc(id(projectId)),
         p = await projectRef.get();
-      assertProject(context, p.exists ? p.data() : null);
+      await assertPlantingProject(context, projectRef, p);
       const docs = await projectRef
         .collection("remoteEvidence")
         .limit(500)

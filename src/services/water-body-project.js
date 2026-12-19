@@ -57,6 +57,10 @@ function isImplementationOrganisation(org) {
   return org?.status === 'active' && roles.includes('sustainability_service_provider') &&
     services.includes('Implementation and support');
 }
+function isServiceProviderOrganisation(org) {
+  const types = [org?.accountType, ...(Array.isArray(org?.accountTypes) ? org.accountTypes : [])];
+  return org?.status === 'active' && types.includes('sustainability_service_provider');
+}
 const organisationPartnerPrefix = 'orgp_';
 
 async function selectedPartner(db, id, type, required) {
@@ -75,13 +79,13 @@ async function selectedPartner(db, id, type, required) {
   }
   if (id.startsWith(organisationPartnerPrefix)) {
     const orgId = id.slice(organisationPartnerPrefix.length);
-    if (type !== 'implementation' || !/^[a-zA-Z0-9_-]{1,123}$/.test(orgId)) fail(400, 'Choose a valid project partner.');
+    if (!['implementation', 'supporting', 'managed_service'].includes(type) || !/^[a-zA-Z0-9_-]{1,123}$/.test(orgId)) fail(400, 'Choose a valid project partner.');
     const snapshot = await db.collection('organizations').doc(orgId).get();
-    if (!snapshot.exists || !isImplementationOrganisation(snapshot.data()))
-      fail(400, 'This implementation organisation is no longer available.');
+    if (!snapshot.exists || !(type === 'managed_service' ? isServiceProviderOrganisation(snapshot.data()) : isImplementationOrganisation(snapshot.data())))
+      fail(400, 'This service organisation is no longer available.');
     const org = snapshot.data();
     return { partnerId: id, name: org.name || orgId, partnerOrgId: orgId,
-      logoUrl: org.logoUrl || org.logo || org.imageUrl || null, access: 'write', role: type };
+      logoUrl: org.logoUrl || org.logo || org.imageUrl || null, access: type === 'supporting' ? 'read_only' : 'write', role: type };
   }
   const snapshot = await db.collection('partnerDirectory').doc(id).get();
   if (!snapshot.exists || (snapshot.data().status && snapshot.data().status !== 'active')) {
@@ -185,7 +189,10 @@ async function buildWaterBodyProject(body, { db, orgId, uid, now = () => new Dat
   const supportingPartners = [];
   for (const id of [...new Set(supportingIds)]) {
     const partner = await selectedPartner(db, id, 'supporting', false);
-    if (partner) supportingPartners.push(partner);
+    if (partner) {
+      const previous = existing?.supportingPartners?.find(p => p.partnerId === id);
+      supportingPartners.push({ ...partner, ...(previous?.access === 'write' ? { access: 'write' } : {}) });
+    }
   }
   const assuranceInput = body.assurancePartners ?? existing?.assurancePartners ?? [];
   if (!Array.isArray(assuranceInput)) fail(400, 'Assurance partners must be a list.');
@@ -263,7 +270,7 @@ async function buildWaterBodyProject(body, { db, orgId, uid, now = () => new Dat
       csrBudget,
       departmentId: body.departmentId ?? existing?.departmentId ?? null,
     },
-    notificationPartners: [implementationPartner, ...supportingPartners, ...assurancePartners].filter(Boolean),
+    notificationPartners: [implementationPartner, managedServicePartner && { ...managedServicePartner, partnerType: 'managed_service' }, ...supportingPartners, ...assurancePartners].filter(Boolean),
   };
 }
 
@@ -334,7 +341,8 @@ async function queuePartnerNotifications(db, projectId, project, partners) {
 }
 
 module.exports = {
-  isImplementationOrganisation, organisationPartnerPrefix,
+  isImplementationOrganisation,
+  isServiceProviderOrganisation, organisationPartnerPrefix,
   AREA_FACTORS,
   ASSURANCE_ROLES,
   OUTCOMES,
