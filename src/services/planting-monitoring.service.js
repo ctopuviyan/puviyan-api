@@ -1,4 +1,5 @@
 const crypto = require("node:crypto");
+const { needsPlantNet, enqueuePlantNet } = require("./plantnet-review.service");
 const { geohashForLocation, geohashQueryBounds } = require("geofire-common");
 const {
   fail,
@@ -259,6 +260,7 @@ function createPlantingMonitoring({
       status: result.status,
       provider: result.provider || null,
       model: result.model || null,
+      identificationUncertainty: result.identificationUncertainty || "unknown",
       summary: String(result.summary || result.reason || "").slice(0, 1500),
       flags: Array.isArray(result.flags)
         ? result.flags.filter((v) => typeof v === "string").slice(0, 20)
@@ -388,6 +390,18 @@ function createPlantingMonitoring({
           });
         });
         safe.flags = [...new Set([...safe.flags, duplicateFlag])];
+      }
+    }
+    if (process.env.PLANTNET_REVIEW_ENABLED === "true" && needsPlantNet(safe)) {
+      try {
+        const observation = await treeRef.collection("observations").doc(obsId).get();
+        const data = observation.data() || {};
+        if (data.storagePath) await enqueuePlantNet(db, {
+          projectId, treeId, observationId: obsId, storagePath: data.storagePath,
+          point: data.selectedTargetPoint,
+        });
+      } catch (_) {
+        logger.warn("Could not enqueue plant identification review", { projectId, treeId, obsId });
       }
     }
     return safe;

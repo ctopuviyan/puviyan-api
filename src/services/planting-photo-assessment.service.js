@@ -1,6 +1,22 @@
 const { fail } = require("./partner-project-policy");
 const sharp = require("sharp");
 
+// The camera finder occupies 68% of each dimension, clamped at the edges.
+async function cropPlantTarget(photo, point) {
+  if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y) ||
+      point.x < 0 || point.x > 1 || point.y < 0 || point.y > 1) return null;
+  const oriented = await sharp(photo.buffer).rotate().toBuffer();
+  const { width, height } = await sharp(oriented).metadata();
+  if (!width || !height) return null;
+  const w = Math.max(1, Math.round(width * .68));
+  const h = Math.max(1, Math.round(height * .68));
+  const left = Math.max(0, Math.min(width - w, Math.round(point.x * width - w / 2)));
+  const top = Math.max(0, Math.min(height - h, Math.round(point.y * height - h / 2)));
+  return { ...photo, buffer: await sharp(oriented)
+    .extract({ left, top, width: w, height: h }).jpeg({ quality: 90 }).toBuffer(),
+    contentType: "image/jpeg" };
+}
+
 function createPlantingPhotoAssessor({
   db,
   fetchImpl = global.fetch,
@@ -158,7 +174,7 @@ function createPlantingPhotoAssessor({
       "Identify the single most likely plant using its common/everyday name (not only a Latin species name) and botanical family. Return JSON only with keys: summary (short string), flags (string array), speciesSuggestions (array with only the single best common name or empty), familySuggestions (array with only the best botanical family or empty), visiblePlant (boolean or null), visiblePlantCount (integer or null), likelyStage (one of seed, seedling, sapling, tree, unclear), imageQuality (good, limited, poor). If multiple distinct plants are visible, include multiple_plants_visible in flags. This is advisory only; do not claim proof of planting or infer coordinates from image content.",
       `User-declared record: ${JSON.stringify(declared).slice(0, 300)}`,
       baseline.selectedTargetPoint
-        ? `The user tapped a target in the camera viewfinder at normalized image coordinates x=${baseline.selectedTargetPoint.x.toFixed(3)}, y=${baseline.selectedTargetPoint.y.toFixed(3)} (origin at top-left). Focus plant-presence and species assessment on the plant closest to this point; ignore other plants when deciding which one is selected. If no distinct plant can be associated with that point, include selected_target_unclear. This is a visual selection, not a geographic coordinate.`
+        ? "The current evidence is cropped to the camera's selected plant viewfinder. Focus on the plant in this crop. If no distinct plant is identifiable, include selected_target_unclear."
         : "",
       baseline.previousStoragePath
         ? "Compare the clearly labeled previous visit image with current images and report uncertainty as a flag."
@@ -167,17 +183,23 @@ function createPlantingPhotoAssessor({
     ]
       .filter(Boolean)
       .join("\n");
-    const parts = [{ text: prompt }];
+    const parts = [{ text: prompt + "\nInclude identificationUncertainty (low, medium, high, or unknown). This is an advisory assessment, not a probability." }];
     for (const photo of photos.slice(0, 3)) {
       parts.push({
         text: photo.reference
           ? "Reference image from the previous visit follows."
           : "Current visit evidence image follows.",
       });
+      // Only cropped pixels go to Gemini. Images without a saved target use
+      // the central viewfinder as a best-effort fallback.
+      const target = !photo.reference && photo === photos.find(p => !p.reference)
+        ? baseline.selectedTargetPoint : null;
+      const input = await cropPlantTarget(photo, target || { x: .5, y: .5 });
+      if (!input) throw new Error("Could not crop evidence.");
       parts.push({
         inline_data: {
-          mime_type: photo.contentType,
-          data: photo.buffer.toString("base64"),
+          mime_type: input.contentType,
+          data: input.buffer.toString("base64"),
         },
       });
     }
@@ -233,6 +255,8 @@ function createPlantingPhotoAssessor({
       return {
         provider: "google",
         model,
+        identificationUncertainty: ["low", "medium", "high"].includes(parsed.identificationUncertainty)
+          ? parsed.identificationUncertainty : "unknown",
         summary: String(
           parsed.summary ||
             "Image check complete. Human review is still required.",
@@ -332,6 +356,7 @@ function createPlantingPhotoAssessor({
       status: "completed",
       provider: "google",
       model: visual.model || model,
+      identificationUncertainty: visual.identificationUncertainty || "unknown",
       summary: visual.summary,
       flags,
       speciesSuggestions: visual.speciesSuggestions || [],
@@ -343,4 +368,4 @@ function createPlantingPhotoAssessor({
     };
   };
 }
-module.exports = { createPlantingPhotoAssessor };
+module.exports = { createPlantingPhotoAssessor, cropPlantTarget };
