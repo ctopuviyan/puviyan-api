@@ -762,6 +762,7 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
         landDetails.existingTreesRemovedCount = landInput.existingTreesRemovedCount;
       }
     }
+    landDetails.existingTreesRemoved ??= false;
     const project = {
       name: text(req.body.name, 'Project name', 100), description: projectDescription,
       ...(Object.keys(landDetails).length ? { landDetails } : {}),
@@ -1168,6 +1169,35 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
       if (contextStoragePath) [result.contextPhotoUrl] = await getBucket().file(contextStoragePath).getSignedUrl({ action: 'read', expires: Date.now() + 15 * 60 * 1000 });
       return result;
     }));
+    // Resolve the first recorded planting's actor for the report without
+    // attributing the planting to the current project owner.
+    const timestampMillis = value => {
+      if (!value) return Infinity;
+      const millis = typeof value.toMillis === 'function' ? value.toMillis() : Date.parse(value);
+      return Number.isFinite(millis) ? millis : Infinity;
+    };
+    const firstPlanting = [...trees.docs].sort((a, b) =>
+      timestampMillis(a.data().plantingDate || a.data().plantedOn || a.data().capturedAt) -
+      timestampMillis(b.data().plantingDate || b.data().plantedOn || b.data().capturedAt) ||
+      timestampMillis(a.data().createdAt) - timestampMillis(b.data().createdAt)
+    )[0]?.data();
+    const resolveReportActor = async uid => {
+      if (!uid) return null;
+      const [v2, legacy] = await Promise.all([
+        db.collection('partnerV2Users').doc(uid).get(),
+        db.collection('partnerUsers').doc(uid).get(),
+      ]);
+      const user = v2.exists ? v2.data() : legacy.exists ? legacy.data() : null;
+      if (!user) return null;
+      const orgId = user.orgId || user.organizationId;
+      const org = orgId ? (await db.collection('organizations').doc(orgId).get()).data() : null;
+      return {
+        actorName: user.displayName || user.name || null,
+        actorRole: (Array.isArray(user.roles) ? user.roles : [user.role]).filter(Boolean).join(', ') || null,
+        actorOrganisationName: org?.name || org?.organizationName || null,
+      };
+    };
+    const firstPlantingActor = await resolveReportActor(firstPlanting?.createdByUid);
     const creatorUid = project.createdByUid || project.createdBy || null;
     let creatorName = project.createdByName || '';
     let creatorOrganisationName = project.createdByOrganisationName || project.createdByOrgName || '';
@@ -1236,6 +1266,7 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
     const projectResponse = {
       id: ref.id,
       ...project,
+      ...(firstPlantingActor ? { firstPlantingActor } : {}),
       actionOwnerOrgName: projectOrg.name || projectOrg.organizationName || project.actionOwnerOrgName || project.orgId || '',
       actionOwnerOrgLogoUrl: await resolvedLogoUrl(projectOrg),
       managedServicePartnerName: managedServicePartner?.name || project.managedServicePartnerName || null,
