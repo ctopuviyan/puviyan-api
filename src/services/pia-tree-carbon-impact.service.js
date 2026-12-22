@@ -5,7 +5,7 @@ const { parse } = require("csv-parse/sync");
 
 const MODEL_NAME = "PIA Tree Carbon Model v1.0";
 const FACTOR_LIBRARY_VERSION = "PIA-TREE-CARBON-FACTORS-V1";
-const METHODOLOGY_VERSION = "modelled_linear_allocation_v1_provisional_survival";
+const METHODOLOGY_VERSION = "modelled_linear_allocation_v1_planting_calendar_days";
 const FACTOR_SOURCE =
   "TreePlantingCO2e_IamPuviyanOrg_PIA_V1.0.csv; modelled planning factors (not verified credits).";
 const CREDITING_PERIOD_YEARS = 20;
@@ -120,7 +120,7 @@ function makeSummary(projectId, records, calculatedAt) {
     const factor = factorFor(record.species);
     const key = `${normalized(record.species) || "unknown species"}|${factor.id}`;
     const elapsedDays = Number.isFinite(plantedAt)
-      ? Math.max(0, (calculatedAtMs - plantedAt) / DAY_MS)
+      ? Math.max(0, Math.floor(calculatedAtMs / DAY_MS) - Math.floor(plantedAt / DAY_MS))
       : null;
     const progress = elapsedDays == null
       ? null

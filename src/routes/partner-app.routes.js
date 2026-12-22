@@ -1177,8 +1177,8 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
       return Number.isFinite(millis) ? millis : Infinity;
     };
     const firstPlanting = [...trees.docs].sort((a, b) =>
-      timestampMillis(a.data().plantingDate || a.data().plantedOn || a.data().capturedAt) -
-      timestampMillis(b.data().plantingDate || b.data().plantedOn || b.data().capturedAt) ||
+      timestampMillis(a.data().capturedAt || a.data().createdAt) -
+      timestampMillis(b.data().capturedAt || b.data().createdAt) ||
       timestampMillis(a.data().createdAt) - timestampMillis(b.data().createdAt)
     )[0]?.data();
     const resolveReportActor = async uid => {
@@ -1200,6 +1200,7 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
     const firstPlantingActor = await resolveReportActor(firstPlanting?.createdByUid);
     const creatorUid = project.createdByUid || project.createdBy || null;
     let creatorName = project.createdByName || '';
+    let creatorRole = project.createdByRole || null;
     let creatorOrganisationName = project.createdByOrganisationName || project.createdByOrgName || '';
     const projectOrgSnapshot = project.orgId
       ? await db.collection('organizations').doc(project.orgId).get()
@@ -1212,6 +1213,7 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
       ]);
       const creator = v2Creator.exists ? v2Creator.data() : partnerCreator.exists ? partnerCreator.data() : {};
       creatorName = creatorName || creator.displayName || creator.name || '';
+      creatorRole ||= creator.role || (Array.isArray(creator.roles) ? creator.roles.join(', ') : null);
       const creatorOrgId = creator.orgId || creator.organizationId || project.orgId;
       if (creatorOrgId) {
         const creatorOrg = creatorOrgId === project.orgId
@@ -1273,6 +1275,7 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
       managedServicePartner: managedServicePartner || null,
       managedServicePartnerLogoUrl: managedServicePartner?.logoUrl || null,
       ...(creatorName ? { createdByName: creatorName } : {}),
+      ...(creatorRole ? { createdByRole: creatorRole } : {}),
       ...(creatorOrganisationName ? { createdByOrganisationName: creatorOrganisationName } : {}),
       implementationPartners,
       supportingPartners,

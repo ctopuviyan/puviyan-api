@@ -33,3 +33,21 @@ test('project calculations omit internal confidence from outputs and snapshots',
   assert.equal(result.summary.projectedLifetimeTco2e, 0.35);
   assert.doesNotMatch(JSON.stringify([result, snapshots]), /confidence/i);
 });
+
+test('carbon uses each planting date rather than capture time, by calendar day', async () => {
+  const ref = {
+    collection: () => ({ doc: () => ({ create: async () => {} }) }),
+    set: async () => {},
+  };
+  const service = createPiaTreeCarbonImpact({
+    db: { collection: () => ({ doc: () => ref }) },
+    now: () => new Date('2026-12-21T18:00:00Z'),
+  });
+  const { summary, plantings } = await service.calculateProject('p', { scope: 'plant_trees' }, [
+    { id: 'a', species: 'Neem', plantingDate: '2026-10-10', capturedAt: '2026-12-19T12:00:00Z' },
+    { id: 'b', species: 'Neem', plantingDate: '2026-12-19', capturedAt: '2026-12-19T12:00:00Z' },
+  ], true);
+  assert.equal(plantings.a.elapsedDays, 72);
+  assert.equal(plantings.b.elapsedDays, 2);
+  assert.ok(Math.abs(summary.estimatedTco2e - 0.35 * 74 / 7305) < 0.000001);
+});
