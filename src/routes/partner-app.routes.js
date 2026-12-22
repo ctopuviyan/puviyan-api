@@ -600,6 +600,19 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
     const startDate = projectDate(req.body.startDate, 'Project start date');
     const endDate = projectDate(req.body.endDate, 'Project end date');
     if (endDate < startDate) fail(400, 'Project end date must be on or after its start date.');
+    const phaseDate = (key, label) => {
+      const value = Object.hasOwn(req.body, key) ? req.body[key] : existing?.[key];
+      return value == null || value === '' ? null : projectDate(value, label);
+    };
+    const plantingStartDate = phaseDate('plantingStartDate', 'Planting start date');
+    const plantingEndDate = phaseDate('plantingEndDate', 'Planting end date');
+    const pitStartDate = phaseDate('pitStartDate', 'Pit digging start date');
+    const pitEndDate = phaseDate('pitEndDate', 'Pit digging end date');
+    if (plantingEndDate && (!plantingStartDate || plantingEndDate < plantingStartDate))
+      fail(400, 'Planting end date must be on or after the planting start date.');
+    if (pitEndDate && (!pitStartDate || pitEndDate < pitStartDate))
+      fail(400, 'Pit digging end date must be on or after the pit digging start date.');
+
     let treeGoal;
     if (req.body.treeGoal !== undefined) {
       if (req.body.scope !== 'plant_trees') fail(400, 'Tree goals are only available for Plant Trees projects.');
@@ -767,7 +780,7 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
       name: text(req.body.name, 'Project name', 100), description: projectDescription,
       ...(Object.keys(landDetails).length ? { landDetails } : {}),
       locationName: text(req.body.locationName, 'Location', 200), scope: req.body.scope,
-      startDate, endDate,
+      startDate, endDate, plantingStartDate, plantingEndDate, pitStartDate, pitEndDate,
       ...(treeGoal !== undefined ? { treeGoal } : {}),
       ...(totalArea ? { totalArea } : {}),
       ...(plannedSpecies ? { plannedSpecies } : {}),
@@ -850,6 +863,7 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
       });
       // Keep the original identity, lifecycle, pricing agreement and evidence.
       const editable = ['name', 'description', 'landDetails', 'locationName', 'startDate', 'endDate',
+        'plantingStartDate', 'plantingEndDate', 'pitStartDate', 'pitEndDate',
         'treeGoal', 'totalArea', 'monitoringPeriodYears', 'monitoringFrequency', 'droneSurveyEnabled',
         'plantingSitePreparation', 'outcomes', 'implementationPartnerId', 'implementationPartnerName',
         'implementationPartners', 'supportingPartnerIds', 'supportingPartners', 'managedServicePartnerId',
@@ -862,7 +876,7 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
       }
       const changedFields = editable.filter(key => JSON.stringify(current[key] ?? null) !== JSON.stringify(changes[key]));
       const updatedAt = new Date().toISOString();
-      await ref.update({ ...changes, updatedAt });
+      await ref.update({ ...changes, ...(current.plantingStartDate !== changes.plantingStartDate ? { piaTreeCarbonImpactDirty: true } : {}), updatedAt });
       if (changedFields.length) await ref.collection('auditLog').add({
         eventType: 'project.updated', actorUid: req.context.uid, changedFields, createdAt: updatedAt,
       });

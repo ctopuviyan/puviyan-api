@@ -51,3 +51,23 @@ test('carbon uses each planting date rather than capture time, by calendar day',
   assert.equal(plantings.b.elapsedDays, 2);
   assert.ok(Math.abs(summary.estimatedTco2e - 0.35 * 74 / 7305) < 0.000001);
 });
+
+test('project planting start controls carbon without overwriting tree dates', async () => {
+  const ref = {
+    collection: () => ({ doc: () => ({ create: async () => {} }) }),
+    set: async () => {},
+  };
+  const service = createPiaTreeCarbonImpact({
+    db: { collection: () => ({ doc: () => ref }) },
+    now: () => new Date('2026-12-21T18:00:00Z'),
+  });
+  const trees = [{ id: 'a', species: 'Neem', plantingDate: '2026-12-19' }];
+  const { summary, plantings } = await service.calculateProject('p', {
+    scope: 'plant_trees', plantingStartDate: '2026-10-10', pitStartDate: '2026-09-01',
+  }, trees, true);
+  assert.equal(plantings.a.elapsedDays, 72);
+  assert.equal(plantings.a.plantingDate, '2026-12-19T00:00:00.000Z');
+  assert.equal(plantings.a.carbonStartDate, '2026-10-10T00:00:00.000Z');
+  assert.equal(summary.dateBasis, 'project_planting_start');
+  assert.ok(Math.abs(summary.estimatedTco2e - .35 * 72 / 7305) < .000001);
+});

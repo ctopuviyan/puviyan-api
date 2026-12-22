@@ -5,7 +5,7 @@ const { parse } = require("csv-parse/sync");
 
 const MODEL_NAME = "PIA Tree Carbon Model v1.0";
 const FACTOR_LIBRARY_VERSION = "PIA-TREE-CARBON-FACTORS-V1";
-const METHODOLOGY_VERSION = "modelled_linear_allocation_v1_planting_calendar_days";
+const METHODOLOGY_VERSION = "modelled_linear_allocation_v1_project_planting_start";
 const FACTOR_SOURCE =
   "TreePlantingCO2e_IamPuviyanOrg_PIA_V1.0.csv; modelled planning factors (not verified credits).";
 const CREDITING_PERIOD_YEARS = 20;
@@ -84,7 +84,7 @@ function factorFor(species) {
   ) || FALLBACK;
 }
 
-function makeSummary(projectId, records, calculatedAt) {
+function makeSummary(projectId, records, calculatedAt, projectPlantingStart = null) {
   const calculatedAtMs = Date.parse(calculatedAt);
   const bySpecies = new Map();
   const plantings = {};
@@ -101,7 +101,10 @@ function makeSummary(projectId, records, calculatedAt) {
 
   for (const record of records) {
     const plantingDate = record.plantingDate || record.capturedAt;
-    const plantedAt = typeof plantingDate === "string" ? Date.parse(plantingDate) : NaN;
+    const projectStartMs = typeof projectPlantingStart === "string" ? Date.parse(projectPlantingStart) : NaN;
+    const useProjectStart = Number.isFinite(projectStartMs);
+    const carbonDate = useProjectStart ? projectPlantingStart : plantingDate;
+    const plantedAt = typeof carbonDate === "string" ? Date.parse(carbonDate) : NaN;
     const plantedCount = record.kind === "seed_spot"
       ? Number(record.seedCount || 0)
       : 1;
@@ -149,7 +152,9 @@ function makeSummary(projectId, records, calculatedAt) {
       verifiedSurvivingCount: validSurvival ? surviving : null,
       assumedSurvivingCount: eligible ? assumedSurviving : null,
       provisionalSurvivingCount: eligible && missingSurvival ? plantedCount : 0,
-      plantingDate: Number.isFinite(plantedAt) ? new Date(plantedAt).toISOString() : null,
+      plantingDate: typeof plantingDate === "string" && Number.isFinite(Date.parse(plantingDate)) ? new Date(plantingDate).toISOString() : null,
+      carbonStartDate: Number.isFinite(plantedAt) ? new Date(plantedAt).toISOString() : null,
+      dateBasis: useProjectStart ? "project_planting_start" : "tree_planting_date",
       elapsedDays: elapsedDays == null ? null : round(elapsedDays, 3),
       creditingProgress: progress == null ? null : round(progress, 8),
       estimatedKgCo2e: eligible ? round(recordToDateTonnes * 1000, 3) : null,
@@ -233,6 +238,8 @@ function makeSummary(projectId, records, calculatedAt) {
     methodology: METHODOLOGY_VERSION,
     factorVersion: FACTOR_LIBRARY_VERSION,
     factorSource: FACTOR_SOURCE,
+    carbonStartDate: projectPlantingStart || null,
+    dateBasis: projectPlantingStart ? "project_planting_start" : "tree_planting_date",
     calculationTimestamp: calculatedAt,
     calculationDate: new Date(calculatedAt).toISOString().slice(0, 10),
     projectId,
@@ -273,6 +280,7 @@ function createPiaTreeCarbonImpact({ db, now = () => new Date() }) {
       suppliedRecords &&
       cached &&
       project.piaTreeCarbonImpactDirty !== true &&
+      (cached.carbonStartDate || null) === (project.plantingStartDate || null) &&
       cached.factorVersion === FACTOR_LIBRARY_VERSION &&
       cached.methodology === METHODOLOGY_VERSION &&
       cached.calculationDate === today &&
@@ -285,6 +293,7 @@ function createPiaTreeCarbonImpact({ db, now = () => new Date() }) {
         projectId,
         suppliedRecords,
         cached.calculationTimestamp,
+        project.plantingStartDate,
       );
       return { summary: cached, plantings };
     }
@@ -294,9 +303,10 @@ function createPiaTreeCarbonImpact({ db, now = () => new Date() }) {
       records = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
     }
     const calculatedAt = now().toISOString();
-    const { summary, plantings } = makeSummary(projectId, records, calculatedAt);
+    const { summary, plantings } = makeSummary(projectId, records, calculatedAt, project.plantingStartDate);
     const snapshotInput = records.map((record) => ({
       plantingId: record.id,
+      carbonStartDate: plantings[record.id]?.carbonStartDate || null,
       plantingDate: record.plantingDate || record.capturedAt || null,
       species: record.species || null,
       kind: record.kind || null,
@@ -311,7 +321,7 @@ function createPiaTreeCarbonImpact({ db, now = () => new Date() }) {
     }));
     const calculationId = `${summary.calculationDate}_${crypto
       .createHash("sha256")
-      .update(JSON.stringify({ version: FACTOR_LIBRARY_VERSION, methodology: METHODOLOGY_VERSION, records: snapshotInput.map((r) => [r.plantingId, r.plantingDate, r.species, r.plantedCount, r.verifiedSurvivingCount, r.latestVerifiedStage, r.latestVerifiedAt, r.latestVerifiedReviewedAt, r.latestVerifiedObservationId]) }))
+      .update(JSON.stringify({ version: FACTOR_LIBRARY_VERSION, methodology: METHODOLOGY_VERSION, records: snapshotInput.map((r) => [r.plantingId, r.plantingDate, r.carbonStartDate, r.species, r.plantedCount, r.verifiedSurvivingCount, r.latestVerifiedStage, r.latestVerifiedAt, r.latestVerifiedReviewedAt, r.latestVerifiedObservationId]) }))
       .digest("hex")
       .slice(0, 24)}`;
     summary.calculationId = calculationId;
