@@ -42,7 +42,7 @@ test("AI assessment gates both providers behind the staging enable flag", async 
   assert.equal(requests, 0);
 });
 
-test("enabled AI checks one photo with Gemini and returns Pl@ntNet family suggestions", async () => {
+test("Gemini receives labeled cropped whole-plant and leaf views together", async () => {
   const db = usageDb();
   const requests = [];
   const assess = createPlantingPhotoAssessor({
@@ -102,26 +102,27 @@ test("enabled AI checks one photo with Gemini and returns Pl@ntNet family sugges
   });
 
   const result = await assess({
-    photos: [{ buffer: Buffer.from("one-photo"), contentType: "image/jpeg" }],
-    baseline: { kind: "sapling", stage: "sapling", species: "Neem" },
+    photos: [
+      { buffer: await require("sharp")({create:{width:100,height:100,channels:3,background:"green"}}).jpeg().toBuffer(), contentType:"image/jpeg", role:"whole_plant" },
+      { buffer: await require("sharp")({create:{width:100,height:100,channels:3,background:"yellow"}}).jpeg().toBuffer(), contentType:"image/jpeg", role:"leaf_detail" },
+    ],
+    baseline: { kind: "sapling", stage: "sapling", species: "Neem",
+      photoEvidenceMode:"whole_and_leaf_v1", selectedTargetPoint:{x:.5,y:.5}, leafTargetPoint:{x:.5,y:.5} },
   });
 
   assert.equal(result.status, "completed");
   assert.equal(result.visiblePlant, true);
-  assert.deepEqual(result.familySuggestions, ["Meliaceae"]);
-  assert.equal(requests.length, 2);
-  const plantNetImages = await requests
-    .find((request) => request.url.includes("my-api.plantnet.org"))
-    .options.body.getAll("images");
-  const geminiPayload = JSON.parse(
-    requests
-      .find((request) => request.url.includes("generativelanguage.googleapis.com"))
-      .options.body,
-  );
-  assert.equal(plantNetImages.length, 1);
-  assert.equal(
-    geminiPayload.contents[0].parts.filter((part) => part.inline_data).length,
-    1,
-  );
-  assert.equal([...db.docs.values()][0], 2);
+  assert.equal(requests.length, 1);
+  const payload = JSON.parse(requests[0].options.body);
+  const parts = payload.contents[0].parts;
+  assert.equal(parts.filter(part => part.inline_data).length, 2);
+  assert.ok(parts.some(part => part.text?.includes("whole-plant view")));
+  assert.ok(parts.some(part => part.text?.includes("Leaf detail")));
+  const images = parts.filter(part => part.inline_data);
+  for (const image of images) {
+    const metadata = await require("sharp")(Buffer.from(image.inline_data.data,"base64")).metadata();
+    assert.equal(metadata.width, 68);
+    assert.equal(metadata.height, 68);
+  }
+  assert.equal([...db.docs.values()][0], 1);
 });

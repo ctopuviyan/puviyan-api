@@ -16,6 +16,8 @@ const { createAccountDeletion } = require('../services/account-deletion.service'
 const { createPiaTreeCarbonImpact, FACTORS, FACTOR_LIBRARY_VERSION, MODEL_NAME } = require('../services/pia-tree-carbon-impact.service');
 const { createInAppProjectNotifications } = require('../services/in-app-project-notifications.service');
 const { createTreeProjectActions } = require('../services/tree-project-actions.service');
+const treeQr = require('../services/tree-qr-labels.service');
+const { serializeProjectTree } = require('../services/project-tree-serialization');
 const { isImplementationOrganisation, isServiceProviderOrganisation, organisationPartnerPrefix, ASSURANCE_ROLES, PARTNER_TYPES, buildWaterBodyProject, queuePartnerNotifications, saveProjectRelations, selectedPartner } = require('../services/water-body-project');
 const waterOutcomeMasters = require('../services/water-body-outcomes');
 const { geohashForLocation } = require('geofire-common');
@@ -30,9 +32,9 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
   const pricing = require('../services/tree-project-pricing.service').createTreePricing(db);
   const management = createPartnerManagement({ db, auth, ...managementOptions });
   const assess = monitoringOptions.assess || createPlantingPhotoAssessor({ db });
-  const monitoring = createPlantingMonitoring({ db, getBucket, logger, ...monitoringOptions, assess });
-  const accountDeletion = createAccountDeletion({ db, auth, getBucket, logger });
   const carbonImpact = createPiaTreeCarbonImpact({ db });
+  const monitoring = createPlantingMonitoring({ db, getBucket, logger, ...monitoringOptions, assess, carbonImpact });
+  const accountDeletion = createAccountDeletion({ db, auth, getBucket, logger });
   const inAppNotifications = createInAppProjectNotifications({ db });
   const projectMapMarkerCache = new Map();
   const resolvedLogoUrl = async (data) => {
@@ -576,10 +578,11 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
   }));
   router.get('/tree-species', wrap(async (_req, res) => {
     res.set('Cache-Control', 'private, max-age=3600, stale-while-revalidate=86400');
+    const library = await carbonImpact.getFactorLibrary();
     res.json({
-      model: MODEL_NAME,
-      factorVersion: FACTOR_LIBRARY_VERSION,
-      species: FACTORS.map((factor) => ({
+      model: library.model,
+      factorVersion: library.version,
+      species: library.factors.map((factor) => ({
         id: factor.id,
         name: factor.species,
         scientificName: factor.scientificName,
@@ -587,6 +590,9 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
         originStatusIndia: factor.originNativeSpecies,
         lifetimeTco2ePerTree: factor.lifetimeTonnes,
         annualizedKgCo2ePerTreePerYear: factor.annualKg,
+        otherNames: (factor.aliases || []).filter(name =>
+          name && name.toLowerCase() !== factor.species.toLowerCase() &&
+          name.toLowerCase() !== (factor.scientificName || '').toLowerCase()),
       })),
     });
   }));
@@ -1175,14 +1181,10 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
         : db.collection('partnerPlantingAudit').where('projectId', '==', ref.id).limit(100).get(),
     ]);
     const backfilledTreeCodes = isWaterBody ? {} : await ensureTreeCodes(ref, project, trees.docs);
-    const records = await Promise.all(trees.docs.map(async doc => {
-      const { storagePath, contextStoragePath, fingerprint, imageHashes, perceptualHash, contextPerceptualHash, captureSessionId, ...record } = doc.data();
-      // Only authenticated, scoped reads mint short-lived URLs; the bucket stays private.
-      const [photoUrl] = await getBucket().file(storagePath).getSignedUrl({ action: 'read', expires: Date.now() + 15 * 60 * 1000 });
-      const result = { id: doc.id, ...record, treeCode: backfilledTreeCodes[doc.id] || record.treeCode || null, photoUrl, carbonImpact: impact?.plantings[doc.id] || null };
-      if (contextStoragePath) [result.contextPhotoUrl] = await getBucket().file(contextStoragePath).getSignedUrl({ action: 'read', expires: Date.now() + 15 * 60 * 1000 });
-      return result;
-    }));
+    const records = await Promise.all(trees.docs.map(doc => serializeProjectTree(doc, {
+      getBucket, treeCode: backfilledTreeCodes[doc.id],
+      carbonImpact: impact?.plantings[doc.id],
+    })));
     // Resolve the first recorded planting's actor for the report without
     // attributing the planting to the current project owner.
     const timestampMillis = value => {
@@ -1418,6 +1420,29 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
     res.status(201).json({ id, uploaded: true });
   }));
   const treeActionUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 15 * 1024 * 1024, files: 1, fields: 3, fieldSize: 2048 } });
+  router.post('/projects/:id/tree-qr/prepare', wrap(async (req, res) => {
+    const { ref, project } = await loadProject(req, true);
+    if (project.scope !== 'plant_trees') fail(400, 'Tree tags require a tree project.');
+    await ensureProjectCode(ref, project);
+    res.json(await treeQr.prepare(db, ref, req.body?.buffer ?? 0));
+  }));
+  router.post('/projects/:id/tree-qr/extra', wrap(async (req, res) => {
+    const { ref, project } = await loadProject(req, true);
+    if (project.scope !== 'plant_trees') fail(400, 'Tree tags require a tree project.');
+    res.json(await treeQr.generateExtra(db, ref, req.body?.count, req.body?.requestId));
+  }));
+  router.post('/projects/:id/tree-qr/find', wrap(async (req, res) => {
+    const { ref, project } = await loadProject(req, true);
+    if (project.scope !== 'plant_trees') fail(400, 'Tree tags require a tree project.');
+    const result = await treeQr.resolve(ref, project, req.body?.treeCode, true);
+    if (!result.plantingId) fail(404, 'No recorded tree has this ID.');
+    res.json(result);
+  }));
+  router.post('/projects/:id/tree-qr/resolve', wrap(async (req, res) => {
+    const { ref, project } = await loadProject(req, true);
+    if (project.scope !== 'plant_trees') fail(400, 'Tree tags require a tree project.');
+    res.json(await treeQr.resolve(ref, project, req.body?.treeCode));
+  }));
   router.get('/projects/:id/tree-actions', wrap(async (req, res) => {
     const { ref, project } = await loadProject(req);
     if (project.scope !== 'plant_trees') fail(400, 'Site actions belong to Plant Trees projects.');
@@ -1547,6 +1572,8 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
     const result=await monitoring.remote(req.context,req.params.id,parsePlanting(req),req.file.buffer);res.status(result.created?201:200).json(result);
   }));
   router.get('/projects/:id/plantings/:plantingId', wrap(async (req,res) => res.json(await monitoring.detail(req.context,req.params.id,req.params.plantingId))));
+  router.post('/projects/:id/plantings/:plantingId/qr', wrap(async (req, res) =>
+    res.json(await monitoring.attachQr(req.context, req.params.id, req.params.plantingId, req.body))));
   router.patch('/projects/:id/plantings/:plantingId/species', wrap(async (req,res) => res.json(await monitoring.confirmSpecies(req.context,req.params.id,req.params.plantingId,req.body))));
   router.post('/projects/:id/plantings/:plantingId/observations', plantingUpload.fields([{name:'photo',maxCount:1},{name:'contextPhoto',maxCount:1}]), wrap(async (req,res) => {
     const photos=req.files||{}; if(!photos.photo?.[0]) fail(400,'A growth photo is required.');

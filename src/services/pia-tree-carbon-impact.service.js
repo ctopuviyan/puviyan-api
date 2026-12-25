@@ -4,10 +4,10 @@ const path = require("node:path");
 const { parse } = require("csv-parse/sync");
 
 const MODEL_NAME = "PIA Tree Carbon Model v1.0";
-const FACTOR_LIBRARY_VERSION = "PIA-TREE-CARBON-FACTORS-V1";
+const FACTOR_LIBRARY_VERSION = "PIA-TREE-CARBON-FACTORS-V1-20261224";
 const METHODOLOGY_VERSION = "modelled_linear_allocation_v1_project_planting_start";
 const FACTOR_SOURCE =
-  "TreePlantingCO2e_IamPuviyanOrg_PIA_V1.0.csv; modelled planning factors (not verified credits).";
+  "TreeC02efactor_PIA_V1_24Dec2026.csv; modelled planning factors (not verified credits).";
 const CREDITING_PERIOD_YEARS = 20;
 const DAYS_PER_YEAR = 365.25;
 const CREDITING_PERIOD_DAYS = CREDITING_PERIOD_YEARS * DAYS_PER_YEAR;
@@ -28,14 +28,15 @@ const FACTORS = factorRows
   .filter((row) => row["Factor ID"] !== "GLOBAL-TREE-FALLBACK-V1")
   .map((row) => {
     const suppliedScientificName = String(row["Scientific name"] || "").trim();
-    const suppliedSpecies = String(row.Species || "").trim();
+    const suppliedSpecies = String(row["Species (display name)"] || row.Species || "").trim();
     // The supplied CSV placed Melia dubia's common name in the scientific-name
     // column. Keep that common name searchable while returning the accepted name.
     const reversedCommonName = suppliedSpecies.toLowerCase() === "melia dubia" &&
       suppliedScientificName.toLowerCase() === "malabar neem";
     const species = reversedCommonName ? suppliedScientificName : suppliedSpecies;
     const scientificName = reversedCommonName ? suppliedSpecies : suppliedScientificName;
-    const aliases = [species, scientificName];
+    const aliases = [species, scientificName, ...String(row["Other names (app search list, not in reports)"] || "")
+      .split(";").map(name => name.trim()).filter(name => name && name !== "-")];
     if (reversedCommonName) aliases.push(suppliedScientificName);
     return {
       id: String(row["Factor ID"] || "").trim(),
@@ -54,7 +55,7 @@ const fallbackRow = factorRows.find(row => row["Factor ID"] === "GLOBAL-TREE-FAL
 if (!fallbackRow) throw new Error("PIA factor file must include the global fallback.");
 const FALLBACK = {
   id: fallbackRow["Factor ID"],
-  species: fallbackRow.Species,
+  species: fallbackRow["Species (display name)"] || fallbackRow.Species,
   scientificName: null,
   aliases: [],
   originNativeSpecies: fallbackRow["Origin status (India)"] || "Unclassified",
@@ -65,6 +66,22 @@ const FALLBACK = {
   source: fallbackRow.Source || FACTOR_SOURCE,
 };
 
+const BUNDLED_FACTOR_LIBRARY = {
+  version: FACTOR_LIBRARY_VERSION, model: MODEL_NAME, source: FACTOR_SOURCE,
+  factors: FACTORS, fallback: FALLBACK,
+};
+
+function validateFactorLibrary(library) {
+  const rows = [...(library?.factors || []), library?.fallback];
+  if (!library?.version || library.model !== MODEL_NAME || !Array.isArray(library.factors) ||
+      !library.factors.length || !library.fallback || library.fallback.id !== "GLOBAL-TREE-FALLBACK-V1" ||
+      rows.some(f => !f || !f.id || !Number.isFinite(f.lifetimeTonnes) || f.lifetimeTonnes <= 0 ||
+        !Number.isFinite(f.annualKg) || Math.abs(f.lifetimeTonnes * 50 - f.annualKg) > 0.001 ||
+        !Array.isArray(f.aliases)) || new Set(rows.map(f => f.id)).size !== rows.length)
+    throw new Error("Invalid PIA tree carbon factor library.");
+  return library;
+}
+
 const TERMINAL_STAGES = new Set(["dead", "missing", "harvested", "removed"]);
 const round = (value, digits = 6) => Number(value.toFixed(digits));
 const normalized = (value) =>
@@ -74,17 +91,18 @@ const normalized = (value) =>
     .replace(/[^a-z0-9]+/g, " ")
     .trim();
 
-function factorFor(species) {
+function factorFor(species, library = BUNDLED_FACTOR_LIBRARY) {
   const candidates = String(species || "")
     .split(/[()]/)
     .map(normalized)
-    .filter(Boolean);
-  return FACTORS.find((factor) =>
+    .filter(Boolean)
+    .map(name => ({ "java plum": "jamun", "pongam": "karanj" })[name] || name);
+  return library.factors.find((factor) =>
     factor.aliases.some((alias) => candidates.includes(normalized(alias))),
-  ) || FALLBACK;
+  ) || library.fallback;
 }
 
-function makeSummary(projectId, records, calculatedAt, projectPlantingStart = null) {
+function makeSummary(projectId, records, calculatedAt, projectPlantingStart = null, library = BUNDLED_FACTOR_LIBRARY) {
   const calculatedAtMs = Date.parse(calculatedAt);
   const bySpecies = new Map();
   const plantings = {};
@@ -120,7 +138,7 @@ function makeSummary(projectId, records, calculatedAt, projectPlantingStart = nu
     // alive for a provisional planning estimate. Keep that assumption explicit.
     const assumedSurviving = validSurvival ? surviving : plantedCount;
     const eligible = !missingDate && !countExceedsPlanted;
-    const factor = factorFor(record.species);
+    const factor = factorFor(record.species, library);
     const key = `${normalized(record.species) || "unknown species"}|${factor.id}`;
     const elapsedDays = Number.isFinite(plantedAt)
       ? Math.max(0, Math.floor(calculatedAtMs / DAY_MS) - Math.floor(plantedAt / DAY_MS))
@@ -142,7 +160,7 @@ function makeSummary(projectId, records, calculatedAt, projectPlantingStart = nu
       survivalVerificationStatus: missingSurvival ? "awaiting_verification" : "verified",
       provisionalEstimate: eligible && missingSurvival,
       factorId: factor.id,
-      factorVersion: FACTOR_LIBRARY_VERSION,
+      factorVersion: library.version,
       lifetimeFactorTco2ePerSurvivingTree: factor.lifetimeTonnes,
       annualizedKgCo2ePerSurvivingTreePerYear: factor.annualKg,
       originNativeSpecies: factor.originNativeSpecies,
@@ -174,7 +192,7 @@ function makeSummary(projectId, records, calculatedAt, projectPlantingStart = nu
         originNativeSpecies: factor.originNativeSpecies,
         originStatusIndia: factor.originNativeSpecies,
         factorId: factor.id,
-        factorVersion: FACTOR_LIBRARY_VERSION,
+        factorVersion: library.version,
         source: factor.source || FACTOR_SOURCE,
         lifetimeTonnesPerSurvivingTree: factor.lifetimeTonnes,
         annualizedKgPerSurvivingTreePerYear: factor.annualKg,
@@ -236,8 +254,8 @@ function makeSummary(projectId, records, calculatedAt, projectPlantingStart = nu
     service: "PIA Tree Carbon Impact",
     model: MODEL_NAME,
     methodology: METHODOLOGY_VERSION,
-    factorVersion: FACTOR_LIBRARY_VERSION,
-    factorSource: FACTOR_SOURCE,
+    factorVersion: library.version,
+    factorSource: library.source,
     carbonStartDate: projectPlantingStart || null,
     dateBasis: projectPlantingStart ? "project_planting_start" : "tree_planting_date",
     calculationTimestamp: calculatedAt,
@@ -268,11 +286,25 @@ function makeSummary(projectId, records, calculatedAt, projectPlantingStart = nu
   return { summary, plantings };
 }
 
-function createPiaTreeCarbonImpact({ db, now = () => new Date() }) {
+function createPiaTreeCarbonImpact({ db, now = () => new Date(), factorLibraryLoader }) {
+  let cachedLibrary, libraryExpires = 0, loadingLibrary;
+  async function getFactorLibrary() {
+    if (factorLibraryLoader) return validateFactorLibrary(await factorLibraryLoader());
+    if (cachedLibrary && Date.now() < libraryExpires) return cachedLibrary;
+    if (!loadingLibrary) loadingLibrary = (async () => {
+      const doc = await db.collection("piaTreeCarbonFactorLibraries").doc("active").get();
+      const library = validateFactorLibrary(doc.exists ? doc.data() : BUNDLED_FACTOR_LIBRARY);
+      cachedLibrary = library;
+      libraryExpires = Date.now() + 60000;
+      return library;
+    })().finally(() => { loadingLibrary = null; });
+    return loadingLibrary;
+  }
   const projects = db.collection("partnerProjects");
 
   async function calculateProject(projectId, project, suppliedRecords, suppliedRecordsComplete = false) {
     if (!project || project.scope !== "plant_trees") return null;
+    const library = await getFactorLibrary();
     const projectRef = projects.doc(projectId);
     const cached = project.piaTreeCarbonImpact;
     const today = now().toISOString().slice(0, 10);
@@ -281,7 +313,7 @@ function createPiaTreeCarbonImpact({ db, now = () => new Date() }) {
       cached &&
       project.piaTreeCarbonImpactDirty !== true &&
       (cached.carbonStartDate || null) === (project.plantingStartDate || null) &&
-      cached.factorVersion === FACTOR_LIBRARY_VERSION &&
+      cached.factorVersion === library.version &&
       cached.methodology === METHODOLOGY_VERSION &&
       cached.calculationDate === today &&
       cached.calculationId
@@ -293,7 +325,7 @@ function createPiaTreeCarbonImpact({ db, now = () => new Date() }) {
         projectId,
         suppliedRecords,
         cached.calculationTimestamp,
-        project.plantingStartDate,
+        project.plantingStartDate, library,
       );
       return { summary: cached, plantings };
     }
@@ -303,7 +335,7 @@ function createPiaTreeCarbonImpact({ db, now = () => new Date() }) {
       records = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
     }
     const calculatedAt = now().toISOString();
-    const { summary, plantings } = makeSummary(projectId, records, calculatedAt, project.plantingStartDate);
+    const { summary, plantings } = makeSummary(projectId, records, calculatedAt, project.plantingStartDate, library);
     const snapshotInput = records.map((record) => ({
       plantingId: record.id,
       carbonStartDate: plantings[record.id]?.carbonStartDate || null,
@@ -321,7 +353,7 @@ function createPiaTreeCarbonImpact({ db, now = () => new Date() }) {
     }));
     const calculationId = `${summary.calculationDate}_${crypto
       .createHash("sha256")
-      .update(JSON.stringify({ version: FACTOR_LIBRARY_VERSION, methodology: METHODOLOGY_VERSION, records: snapshotInput.map((r) => [r.plantingId, r.plantingDate, r.carbonStartDate, r.species, r.plantedCount, r.verifiedSurvivingCount, r.latestVerifiedStage, r.latestVerifiedAt, r.latestVerifiedReviewedAt, r.latestVerifiedObservationId]) }))
+      .update(JSON.stringify({ version: library.version, methodology: METHODOLOGY_VERSION, records: snapshotInput.map((r) => [r.plantingId, r.plantingDate, r.carbonStartDate, r.species, r.plantedCount, r.verifiedSurvivingCount, r.latestVerifiedStage, r.latestVerifiedAt, r.latestVerifiedReviewedAt, r.latestVerifiedObservationId]) }))
       .digest("hex")
       .slice(0, 24)}`;
     summary.calculationId = calculationId;
@@ -355,6 +387,7 @@ function createPiaTreeCarbonImpact({ db, now = () => new Date() }) {
   }
 
   async function calculateOrganisation(orgId, projectDocuments) {
+    const library = await getFactorLibrary();
     const projectResults = [];
     for (const document of projectDocuments) {
       const project = document.data();
@@ -364,7 +397,7 @@ function createPiaTreeCarbonImpact({ db, now = () => new Date() }) {
       if (
         cached &&
         project.piaTreeCarbonImpactDirty !== true &&
-        cached.factorVersion === FACTOR_LIBRARY_VERSION &&
+        cached.factorVersion === library.version &&
         cached.methodology === METHODOLOGY_VERSION &&
         cached.calculationDate === today
       ) {
@@ -396,8 +429,8 @@ function createPiaTreeCarbonImpact({ db, now = () => new Date() }) {
       service: "PIA Tree Carbon Impact",
       model: MODEL_NAME,
       methodology: METHODOLOGY_VERSION,
-      factorVersion: FACTOR_LIBRARY_VERSION,
-      factorSource: FACTOR_SOURCE,
+      factorVersion: library.version,
+      factorSource: library.source,
       calculationTimestamp,
       calculationDate: calculationTimestamp.slice(0, 10),
       organisationId: orgId,
@@ -422,7 +455,7 @@ function createPiaTreeCarbonImpact({ db, now = () => new Date() }) {
     return { summary, projects: projectResults };
   }
 
-  return { calculateProject, calculateOrganisation };
+  return { calculateProject, calculateOrganisation, getFactorLibrary };
 }
 
 module.exports = {
@@ -433,6 +466,8 @@ module.exports = {
   CREDITING_PERIOD_DAYS,
   FACTORS,
   FALLBACK,
+  BUNDLED_FACTOR_LIBRARY,
+  validateFactorLibrary,
   factorFor,
   createPiaTreeCarbonImpact,
 };
