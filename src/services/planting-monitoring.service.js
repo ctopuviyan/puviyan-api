@@ -502,6 +502,8 @@ function createPlantingMonitoring({
                 fail(409, "This record ID already has different evidence.");
               return { id: ref.id, created: false, saved: true };
             }
+            const deleted = await tx.get(db.collection("partnerPlantingDeletions").doc(`${projectId}_${ref.id}`));
+            if (deleted.exists) fail(409, "This tree record was permanently deleted. Start a new capture.");
             const session = await validSession(
               tx,
               context,
@@ -656,6 +658,48 @@ function createPlantingMonitoring({
         );
       return result;
     },
+    async deleteTree(context, projectId, treeId, confirmation) {
+      // Only organisation/partner admins and platform admins may permanently delete.
+      if (!context.canWrite || !context.roles.some(role =>
+        ["puviyan_admin", "org_admin", "partner_admin"].includes(role)))
+        fail(403, "Only an administrator can delete a tree record.");
+      if (confirmation !== "PERMANENTLY_DELETE")
+        fail(400, "Confirm permanent deletion.");
+      const projectRef = projects.doc(id(projectId));
+      const treeRef = projectRef.collection("trees").doc(id(treeId));
+      const jobRef = db.collection("partnerPlantingDeletions").doc(`${projectId}_${treeId}`);
+      await db.runTransaction(async tx => {
+        const project = await tx.get(projectRef);
+        await assertPlantingProject(context, projectRef, project, true, tx);
+        if (project.data().scope !== "plant_trees") fail(400, "Choose a Plant Trees project.");
+        const [tree, job] = await Promise.all([tx.get(treeRef), tx.get(jobRef)]);
+        if (job.exists && job.data().status === "deleted") return;
+        if (!tree.exists && !job.exists) fail(404, "Planting not found.");
+        if (tree.exists) tx.update(treeRef, { deleting: true });
+        if (!job.exists) tx.create(jobRef, {
+          projectId, treeId, actorUid: context.uid, status: "deleting", createdAt: stamp(),
+        });
+        tx.set(projectRef, { piaTreeCarbonImpactDirty: true }, { merge: true });
+      });
+      // Retire printed tags and remove location lookup. Evidence files may be
+      // referenced by retake projects, so keep them for those records and audit.
+      const bindings = await projectRef.collection("treeQrBindings").where("plantingId", "==", treeId).get();
+      const batch = db.batch();
+      for (const binding of bindings.docs) batch.set(binding.ref, {
+        status: "retired", retiredAt: stamp(), retirementReason: "tree_deleted",
+      }, { merge: true });
+      batch.delete(locations.doc(locationId(projectId, treeId)));
+      await batch.commit();
+      await db.recursiveDelete(treeRef);
+      await db.runTransaction(async tx => {
+        const job = await tx.get(jobRef);
+        if (job.data()?.status === "deleted") return;
+        tx.set(jobRef, { status: "deleted", deletedAt: stamp() }, { merge: true });
+        tx.set(projectRef, { piaTreeCarbonImpactDirty: true }, { merge: true });
+        audit(tx, context, projectId, treeId, "planting.deleted", { permanent: true });
+      });
+      return { success: true };
+    },
     async detail(context, projectId, treeId) {
       const projectRef = projects.doc(id(projectId)),
         p = await projectRef.get();
@@ -735,6 +779,7 @@ function createPlantingMonitoring({
         ref = projectRef.collection("trees").doc(id(treeId)),
         initial = await ref.get();
       if (!initial.exists) fail(404, "Planting not found.");
+      if (initial.data().deleting) fail(409, "This tree is being deleted.");
       const data = captureMetadata(input, {
           tree: initial.data(),
           now: now().getTime(),
@@ -797,6 +842,7 @@ function createPlantingMonitoring({
               tx.get(obsRef),
             ]);
             if (!current.exists) fail(404, "Planting not found.");
+            if (current.data().deleting) fail(409, "This tree is being deleted.");
             if (existing.exists) {
               if (
                 existing.data().createdByUid !== context.uid ||
@@ -941,6 +987,7 @@ function createPlantingMonitoring({
         await actor(tx, context, projectRef, true, true);
         const [tree, obs] = await Promise.all([tx.get(ref), tx.get(obsRef)]);
         if (!tree.exists || !obs.exists) fail(404, "Observation not found.");
+        if (tree.data().deleting) fail(409, "This tree is being deleted.");
         const old = obs.data();
         if (old.createdByUid === context.uid)
           fail(403, "Another organisation reviewer must assess your evidence.");
@@ -1070,6 +1117,7 @@ function createPlantingMonitoring({
         const { project } = await actor(tx, context, projectRef, true);
         const treeDoc = await tx.get(treeRef);
         if (!treeDoc.exists) fail(404, "Planting not found.");
+        if (treeDoc.data().deleting) fail(409, "This tree is being deleted.");
         const tree = treeDoc.data();
         if (tree.kind === "seed_spot") fail(400, "Tree tags require an individual tree.");
         const activeTag = treeQr.activeTag(tree);
@@ -1102,6 +1150,7 @@ function createPlantingMonitoring({
         const doc = await tx.get(ref);
         if (!doc.exists) fail(404, "Planting not found.");
         const d = doc.data();
+        if (d.deleting) fail(409, "This tree is being deleted.");
         if (d.createdByUid !== context.uid && !canReview(context))
           fail(
             403,
@@ -1136,6 +1185,7 @@ function createPlantingMonitoring({
         const doc = await tx.get(ref);
         if (!doc.exists) fail(404, "Planting not found.");
         const tree = doc.data();
+        if (tree.deleting) fail(409, "This tree is being deleted.");
         if (tree.createdByUid !== context.uid && !canReview(context))
           fail(
             403,
