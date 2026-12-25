@@ -309,7 +309,6 @@ function createPiaTreeCarbonImpact({ db, now = () => new Date(), factorLibraryLo
     const cached = project.piaTreeCarbonImpact;
     const today = now().toISOString().slice(0, 10);
     if (
-      suppliedRecords &&
       cached &&
       project.piaTreeCarbonImpactDirty !== true &&
       (cached.carbonStartDate || null) === (project.plantingStartDate || null) &&
@@ -321,12 +320,9 @@ function createPiaTreeCarbonImpact({ db, now = () => new Date(), factorLibraryLo
       // Per-planting values are independent, so calculate them only for the
       // records this response returns. This avoids reading a potentially large
       // historical snapshot document just to decorate the visible tree list.
-      const { plantings } = makeSummary(
-        projectId,
-        suppliedRecords,
-        cached.calculationTimestamp,
-        project.plantingStartDate, library,
-      );
+      const plantings = suppliedRecords ? makeSummary(
+        projectId, suppliedRecords, cached.calculationTimestamp, project.plantingStartDate, library,
+      ).plantings : {};
       return { summary: cached, plantings };
     }
     let records = suppliedRecords;
