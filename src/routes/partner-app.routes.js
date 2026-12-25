@@ -1642,6 +1642,8 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
     if(!req.file) fail(400,'An imagery preview is required.');
     const result=await monitoring.remote(req.context,req.params.id,parsePlanting(req),req.file.buffer);res.status(result.created?201:200).json(result);
   }));
+  router.delete('/projects/:id/plantings/:plantingId', wrap(async (req, res) =>
+    res.json(await monitoring.deleteTree(req.context, req.params.id, req.params.plantingId, req.body?.confirmation))));
   router.get('/projects/:id/plantings/:plantingId', wrap(async (req,res) => res.json(await monitoring.detail(req.context,req.params.id,req.params.plantingId))));
   router.post('/projects/:id/plantings/:plantingId/qr', wrap(async (req, res) =>
     res.json(await monitoring.attachQr(req.context, req.params.id, req.params.plantingId, req.body))));
