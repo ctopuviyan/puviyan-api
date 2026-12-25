@@ -84,6 +84,10 @@ function captureMetadata(
     ].includes(data.locationSource)
   )
     fail(400, "Choose a supported planting location method.");
+  data.locationPolicyVersion = input.locationPolicyVersion === 1 ? 1 : null;
+  data.boundaryOverride = input.boundaryOverride === true;
+  if (data.locationPolicyVersion === 1 && data.locationSource !== "phone_gps_nearby")
+    fail(400, "Phone location is required before taking a photo.");
   data.targetSelectionConfirmed = input.targetSelectionConfirmed === true;
   data.vegetationCoveragePercent =
     input.vegetationCoveragePercent == null
@@ -120,6 +124,16 @@ function captureMetadata(
     )
       fail(400, "Choose a valid target point on the camera viewfinder.");
     data.selectedTargetPoint = { x: point.x, y: point.y };
+  }
+  if (input.photoEvidenceMode != null) {
+    if (input.photoEvidenceMode !== "whole_and_leaf_v1")
+      fail(400, "Unsupported photo evidence mode.");
+    data.photoEvidenceMode = input.photoEvidenceMode;
+    const point = input.leafTargetPoint;
+    if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y) ||
+        point.x < 0 || point.x > 1 || point.y < 0 || point.y > 1)
+      fail(400, "Select a valid leaf target point.");
+    data.leafTargetPoint = { x: point.x, y: point.y };
   }
   // Empty notes are valid, while non-string/oversized notes are not.
   if (input.notes == null || input.notes === "") data.notes = "";
@@ -173,6 +187,11 @@ function captureMetadata(
   if (!legacy && !data.captureSessionId)
     fail(400, "Start a fresh capture session before taking photos.");
   if (baseline) {
+    if (input.qrTreeCode != null) {
+      if (typeof input.qrTreeCode !== "string" || !/^[A-Z0-9_-]{1,100}_TRE\d{7}$/.test(input.qrTreeCode))
+        fail(400, "Invalid tree QR code.");
+      data.qrTreeCode = input.qrTreeCode;
+    }
     data.kind = input.kind || "tree";
     if (!KINDS.includes(data.kind))
       fail(400, "Choose seed planting spot, sapling or tree.");
@@ -278,6 +297,8 @@ function publicRecord(data) {
   const {
     storagePath,
     contextStoragePath,
+    referenceStoragePath,
+    referenceContextStoragePath,
     fingerprint,
     imageHashes,
     perceptualHash,

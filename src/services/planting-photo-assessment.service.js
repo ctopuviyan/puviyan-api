@@ -173,9 +173,11 @@ function createPlantingPhotoAssessor({
       "Assess only visible content: whether a plant/seedling is visible, likely visible growth stage, whether image is blurry/obstructed, whether a ruler/scale is visible, and an approximate count of distinct plant targets visible. A target is an individual tree/sapling, not each leaf or branch.",
       "Identify the single most likely plant using its common/everyday name (not only a Latin species name) and botanical family. Return JSON only with keys: summary (short string), flags (string array), speciesSuggestions (array with only the single best common name or empty), familySuggestions (array with only the best botanical family or empty), visiblePlant (boolean or null), visiblePlantCount (integer or null), likelyStage (one of seed, seedling, sapling, tree, unclear), imageQuality (good, limited, poor). If multiple distinct plants are visible, include multiple_plants_visible in flags. This is advisory only; do not claim proof of planting or infer coordinates from image content.",
       `User-declared record: ${JSON.stringify(declared).slice(0, 300)}`,
-      baseline.selectedTargetPoint
-        ? "The current evidence is cropped to the camera's selected plant viewfinder. Focus on the plant in this crop. If no distinct plant is identifiable, include selected_target_unclear."
-        : "",
+      baseline.photoEvidenceMode === "whole_and_leaf_v1"
+        ? "Use the whole-plant and leaf-detail views together to identify the same plant. Treat conflicting features as uncertain. Do not identify the leaf as a second plant."
+        : baseline.selectedTargetPoint
+          ? "Focus on the selected plant in the cropped viewfinder. If unclear, include selected_target_unclear."
+          : "",
       baseline.previousStoragePath
         ? "Compare the clearly labeled previous visit image with current images and report uncertainty as a flag."
         : "",
@@ -188,12 +190,15 @@ function createPlantingPhotoAssessor({
       parts.push({
         text: photo.reference
           ? "Reference image from the previous visit follows."
-          : "Current visit evidence image follows.",
+          : photo.role === "whole_plant" ? "Current whole-plant view follows."
+            : photo.role === "leaf_detail" ? "Leaf detail from the same plant follows."
+            : "Current visit evidence image follows.",
       });
       // Only cropped pixels go to Gemini. Images without a saved target use
       // the central viewfinder as a best-effort fallback.
-      const target = !photo.reference && photo === photos.find(p => !p.reference)
-        ? baseline.selectedTargetPoint : null;
+      const target = photo.role === "leaf_detail" ? baseline.leafTargetPoint
+        : !photo.reference && photo === photos.find(p => !p.reference)
+          ? baseline.selectedTargetPoint : null;
       const input = await cropPlantTarget(photo, target || { x: .5, y: .5 });
       if (!input) throw new Error("Could not crop evidence.");
       parts.push({

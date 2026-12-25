@@ -1,3 +1,5 @@
+const treeQr = require('./tree-qr-labels.service');
+const { boundaryStatus: projectBoundaryStatus } = require('./project-boundary-tolerance');
 const crypto = require("node:crypto");
 const { needsPlantNet, enqueuePlantNet } = require("./plantnet-review.service");
 const { geohashForLocation, geohashQueryBounds } = require("geofire-common");
@@ -5,7 +7,6 @@ const {
   fail,
   contextFor,
   assertProject,
-  assertProjectBoundary,
   text,
   validDate,
 } = require("./partner-project-policy");
@@ -25,6 +26,7 @@ const sha = (value) => crypto.createHash("sha256").update(value).digest("hex");
 function createPlantingMonitoring({
   db,
   getBucket,
+  carbonImpact,
   logger = console,
   now = () => new Date(),
   assess = async () => ({ status: "not_configured" }),
@@ -192,6 +194,12 @@ function createPlantingMonitoring({
           action: "read",
           expires: now().getTime() + 15 * 60000,
         });
+    if (data.referenceStoragePath)
+      [result.referencePhotoUrl] = await getBucket().file(data.referenceStoragePath)
+        .getSignedUrl({ action: "read", expires: now().getTime() + 15 * 60000 });
+    if (data.referenceContextStoragePath)
+      [result.referenceContextPhotoUrl] = await getBucket().file(data.referenceContextStoragePath)
+        .getSignedUrl({ action: "read", expires: now().getTime() + 15 * 60000 });
     return result;
   }
   async function checkedPhotoHashes(tx, photos) {
@@ -216,9 +224,11 @@ function createPlantingMonitoring({
       });
   }
   async function requestAssessment(projectId, treeId, obsId, photos, baseline) {
-    let assessmentPhotos = photos.map((p) => ({
+    let assessmentPhotos = photos.map((p, index) => ({
       buffer: p.buffer,
       contentType: p.contentType,
+      role: baseline.photoEvidenceMode === "whole_and_leaf_v1"
+        ? (index === 0 ? "whole_plant" : "leaf_detail") : undefined,
     }));
     if (baseline.previousStoragePath) {
       try {
@@ -452,11 +462,15 @@ function createPlantingMonitoring({
       await assertPlantingProject(context, projectRef, initial, true);
       if (initial.data().scope !== "plant_trees")
         fail(400, "Choose a Plant Trees project.");
+      if (data.photoEvidenceMode === "whole_and_leaf_v1" && !contextPhoto)
+        fail(400, "A leaf detail photo is required.");
       const assessmentBaseline = {
         kind: data.kind,
         stage: data.stage,
         species: data.species,
         selectedTargetPoint: data.selectedTargetPoint || null,
+        photoEvidenceMode: data.photoEvidenceMode || null,
+        leafTargetPoint: data.leafTargetPoint || null,
       };
       const assessment = await requestAssessment(
         projectId,
@@ -477,7 +491,9 @@ function createPlantingMonitoring({
           db.runTransaction(async (tx) => {
             const { project } = await actor(tx, context, projectRef, true),
               existing = await tx.get(ref);
-            const boundaryStatus = assertProjectBoundary(project, data);
+            const boundaryStatus = projectBoundaryStatus(project, data);
+            if (boundaryStatus === "outside" && data.locationPolicyVersion === 1 && !data.boundaryOverride)
+              fail(409, "This tree is outside the project boundary.");
             if (existing.exists) {
               if (
                 existing.data().createdByUid !== context.uid ||
@@ -544,6 +560,11 @@ function createPlantingMonitoring({
               locationSource: data.locationSource,
               perceptualHash: photos[0].perceptualHash,
             };
+            if (data.qrTreeCode && data.kind === "seed_spot")
+              fail(400, "Tree tags cannot identify a group of seeds.");
+            const qrBinding = data.qrTreeCode
+              ? await treeQr.checkClaim(tx, projectRef, project, data.qrTreeCode)
+              : null;
             const createdAt = stamp();
             const treeSequence = Number.isInteger(project.treeSequence)
               ? project.treeSequence + 1
@@ -551,10 +572,11 @@ function createPlantingMonitoring({
             const projectPrefix =
               /^(.+[-_]PRJ\d{5})/.exec(project.projectCode || "")?.[1] ||
               projectId;
-            const treeCode = `${projectPrefix}_TRE${String(treeSequence).padStart(7, "0")}`;
+            const treeCode = data.qrTreeCode || `${projectPrefix}_TRE${String(treeSequence).padStart(7, "0")}`;
             const root = {
               ...data,
               treeCode,
+              ...(data.qrTreeCode ? { qrAttachedCode: data.qrTreeCode, qrAttachedAt: createdAt } : {}),
               monitoringVersion: 2,
               orgId: project.orgId,
               departmentId: project.departmentId || null,
@@ -597,11 +619,12 @@ function createPlantingMonitoring({
               revision: 1,
               aiAssessment: { status: "not_configured" },
             };
+            if (qrBinding) tx.create(qrBinding, { plantingId: ref.id, treeCode, createdAt });
             tx.create(ref, root);
             tx.create(obsRef, obs);
             tx.set(
               projectRef,
-              { treeSequence, piaTreeCarbonImpactDirty: true },
+              { ...(qrBinding ? {} : { treeSequence }), piaTreeCarbonImpactDirty: true },
               { merge: true },
             );
             tx.create(locations.doc(pointId), {
@@ -649,7 +672,7 @@ function createPlantingMonitoring({
             canReview(context) && d.data().createdByUid !== context.uid,
         })),
       );
-      if (!observations.length)
+      if (!observations.length && !tree.data().retakeSource)
         observations.push({
           id: "legacy-baseline",
           ...(await sign(tree.data())),
@@ -657,6 +680,10 @@ function createPlantingMonitoring({
           reviewStatus: "legacy_unreviewed",
           canReview: false,
         });
+      const referenceDocs = tree.data().retakeSource
+        ? await ref.collection("referenceObservations").limit(500).get() : null;
+      const referenceObservations = referenceDocs
+        ? await Promise.all(referenceDocs.docs.map(async d => ({id:d.id, ...(await sign(d.data()))}))) : [];
       observations.sort((a, b) =>
         String(a.capturedAt).localeCompare(String(b.capturedAt)),
       );
@@ -676,9 +703,13 @@ function createPlantingMonitoring({
               basis: "reviewed_user_measurements",
             }
           : null;
+      const impact = carbonImpact
+        ? await carbonImpact.calculateProject(projectId, p.data(), [{ id: tree.id, ...tree.data() }])
+        : null;
       return {
-        planting: { id: tree.id, ...(await sign(tree.data())) },
+        planting: { id: tree.id, ...(await sign(tree.data())), carbonImpact: impact?.plantings[tree.id] || null },
         observations,
+        referenceObservations,
         growth,
         overdue:
           Date.parse(
@@ -718,12 +749,16 @@ function createPlantingMonitoring({
       );
       const p = await projectRef.get();
       await assertPlantingProject(context, projectRef, p, true);
+      if (data.photoEvidenceMode === "whole_and_leaf_v1" && !contextPhoto)
+        fail(400, "A leaf detail photo is required.");
       const assessmentBaseline = {
         kind: initial.data().kind || "tree",
         stage: data.stage,
         species: initial.data().species,
-        previousStoragePath: initial.data().storagePath,
+        previousStoragePath: initial.data().storagePath || initial.data().referenceStoragePath,
         selectedTargetPoint: data.selectedTargetPoint || null,
+        photoEvidenceMode: data.photoEvidenceMode || null,
+        leafTargetPoint: data.leafTargetPoint || null,
       };
       const assessment = await requestAssessment(
         projectId,
@@ -754,7 +789,9 @@ function createPlantingMonitoring({
         async (paths) =>
           db.runTransaction(async (tx) => {
             const { project } = await actor(tx, context, projectRef, true);
-            const boundaryStatus = assertProjectBoundary(project, data);
+            const boundaryStatus = projectBoundaryStatus(project, data);
+            if (boundaryStatus === "outside" && data.locationPolicyVersion === 1 && !data.boundaryOverride)
+              fail(409, "This tree is outside the project boundary.");
             const [current, existing] = await Promise.all([
               tx.get(ref),
               tx.get(obsRef),
@@ -850,6 +887,15 @@ function createPlantingMonitoring({
               aiAssessment: { status: "not_configured" },
             });
             tx.update(ref, {
+              ...(tree.retakeSource && !tree.storagePath ? {
+                storagePath: paths[0], contextStoragePath: paths[1] || null,
+                perceptualHash: photos[0].perceptualHash, capturedAt: data.capturedAt,
+                retakeStatus: "captured",
+              } : {}),
+              flags: [...new Set([...(tree.flags || []).filter(f => !["outside_project_boundary", "gps_accuracy_over_20m"].includes(f)),
+                ...flags.filter(f => ["outside_project_boundary", "gps_accuracy_over_20m"].includes(f))])],
+              validationRemarks: [...new Set([...(tree.validationRemarks || []).filter(f => !["location_outside_project_boundary", "gps_accuracy_over_20m"].includes(f)),
+                ...validationRemarks.filter(f => ["location_outside_project_boundary", "gps_accuracy_over_20m"].includes(f))])],
               latestObservationAt: data.capturedAt,
               updatedAt: createdAt,
               latestReviewStatus: "pending",
@@ -1014,6 +1060,32 @@ function createPlantingMonitoring({
           manualOverrideReason,
         });
         return { success: true, reviewStatus: body.decision };
+      });
+    },
+    async attachQr(context, projectId, treeId, body = {}) {
+      const projectRef = projects.doc(id(projectId));
+      const treeRef = projectRef.collection("trees").doc(id(treeId));
+      const code = body.treeCode;
+      return db.runTransaction(async tx => {
+        const { project } = await actor(tx, context, projectRef, true);
+        const treeDoc = await tx.get(treeRef);
+        if (!treeDoc.exists) fail(404, "Planting not found.");
+        const tree = treeDoc.data();
+        if (tree.kind === "seed_spot") fail(400, "Tree tags require an individual tree.");
+        const activeTag = treeQr.activeTag(tree);
+        if (activeTag === code) return { success: true };
+        if (activeTag && body.replace !== true)
+          fail(409, "Confirm replacement of the current QR tag.");
+        const binding = await treeQr.checkClaim(tx, projectRef, project, code);
+        const previous = activeTag || tree.treeCode;
+        const previousRef = previous ? projectRef.collection("treeQrBindings").doc(previous) : null;
+        if (previousRef) await tx.get(previousRef);
+        const timestamp = stamp();
+        if (previousRef) tx.set(previousRef, { plantingId: treeId, status: "retired", retiredAt: timestamp }, { merge: true });
+        tx.create(binding, { plantingId: treeId, treeCode: code, status: "active", createdAt: timestamp });
+        tx.update(treeRef, { qrAttachedCode: code, legacyQrCodes: [], qrAttachedAt: timestamp, revision: (tree.revision || 1) + 1 });
+        audit(tx, context, projectId, treeId, "planting.qr.attached", { treeCode: code, previousCode: previous || null });
+        return { success: true };
       });
     },
     async schedule(context, projectId, treeId, body) {
