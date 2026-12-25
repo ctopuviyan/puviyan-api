@@ -33,6 +33,7 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
   const management = createPartnerManagement({ db, auth, ...managementOptions });
   const assess = monitoringOptions.assess || createPlantingPhotoAssessor({ db });
   const carbonImpact = createPiaTreeCarbonImpact({ db });
+  const overviewCalculations = new Map();
   const monitoring = createPlantingMonitoring({ db, getBucket, logger, ...monitoringOptions, assess, carbonImpact });
   const accountDeletion = createAccountDeletion({ db, auth, getBucket, logger });
   const inAppNotifications = createInAppProjectNotifications({ db });
@@ -371,7 +372,7 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
     if (permission === 'verify' && !canVerify) fail(403, 'Only an Assurance Partner can verify or flag readings.');
     return { ref, project, canEdit, canVerify };
   }
-  const serialise = snapshot => ({ id: snapshot.id, ...snapshot.data() });
+  const serialise = snapshot => ({ ...snapshot.data(), id: snapshot.id });
   const sortLatest = list => list.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
   const identifierSequences = db.collection('partnerIdentifierSequences');
   const organisationCode = (org, orgId) => String(org?.identifierCode || org?.orgCode || org?.shortCode || org?.code || org?.name || orgId)
@@ -540,16 +541,29 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
     let assignedProjects = [];
     if (!c.superAdmin && c.orgId && (!requestedOrgId || requestedOrgId === c.orgId)) {
       const partnerRelations = await db.collectionGroup('partners').where('partnerOrgId', '==', c.orgId).limit(500).get();
-      assignedProjects = await Promise.all(partnerRelations.docs
+      const refs = [...new Map(partnerRelations.docs
         .filter(doc => ['implementation', 'supporting', 'assurance', 'managed_service'].includes(doc.data().partnerType))
-        .map(doc => doc.ref.parent.parent)
-        .filter(Boolean)
-        .map(projectRef => projectRef.get()));
+        .map(doc => doc.ref.parent.parent).filter(Boolean)
+        .map(ref => [ref.path, ref])).values()];
+      // Firestore getAll batches reads and avoids one network round trip per relation.
+      for (let i = 0; i < refs.length; i += 100) {
+        assignedProjects.push(...await db.getAll(...refs.slice(i, i + 100)));
+      }
     }
     const projectDocs = [...snapshots.flatMap(s => s.docs), ...assignedProjects].filter(doc => doc.exists);
     const deduped = new Map(projectDocs.map(doc => [doc.id, doc]));
     const visible = [...deduped.values()].map(serialise).filter(p => (!c.departmentScoped || p.orgId !== c.orgId || c.departmentIds.includes(p.departmentId)) && (!c.collaborations?.[p.orgId] || Object.hasOwn(c.collaborations, p.orgId)));
-    res.json({ projects: sortLatest(visible) });
+    const summaries = visible.map(project => {
+      if (project.scope !== 'plant_trees') return project;
+      const { piaTreeCarbonImpact: impact, ...rest } = project;
+      // The directory needs totals only. Species and per-tree data are fetched
+      // on demand for the overview/report instead of repeated for every card.
+      const { species, ...totals } = impact || {};
+      return { ...rest, carbonImpact: impact ? totals : null,
+        plantedTreeCount: Array.isArray(species)
+          ? species.reduce((sum, row) => sum + (Number(row.plantedCount) || 0), 0) : null };
+    });
+    res.json({ projects: sortLatest(summaries) });
   }));
   router.get('/project-partners', wrap(async (req, res) => {
     const type = req.query.type;
@@ -824,6 +838,23 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
     if (!c.canWrite) fail(403, 'Your approved roles allow viewing only.');
     const orgId = req.body.orgId || c.orgId;
     if (orgId !== c.orgId && (!c.collaborations?.[orgId] || !c.providerCanWrite || c.collaborations[orgId] !== 'write')) assertOrg(c, orgId);
+    const requestKey = req.body.clientRequestId;
+    if (requestKey != null && (typeof requestKey !== 'string' || !/^[a-zA-Z0-9_-]{16,100}$/.test(requestKey))) fail(400, 'Invalid create request ID.');
+    const requestedRef = requestKey ? projects.doc(crypto.createHash('sha256').update(JSON.stringify([c.uid, orgId, requestKey])).digest('hex')) : null;
+    if (requestedRef) {
+      const existing = await requestedRef.get();
+      if (existing.exists) return res.json({ project: { ...existing.data(), id: existing.id } });
+    }
+    const createProjectRecord = async data => {
+      if (!requestedRef) return { ref: await projects.add(data), created: true };
+      try {
+        await requestedRef.create(data);
+        return { ref: requestedRef, created: true };
+      } catch (error) {
+        if (error.code !== 6 && error.code !== 'already-exists') throw error;
+        return { ref: requestedRef, created: false };
+      }
+    };
     const org = await db.collection('organizations').doc(orgId).get();
     if (!org.exists || (org.data().status && org.data().status !== 'active')) fail(400, 'Choose an active organisation.');
     const departmentId = req.body.departmentId || null;
@@ -838,7 +869,11 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
       built.project.actionOwnerOrgName = org.data().name || orgId;
       built.project.departmentId = departmentId;
       built.project.projectCode = await allocateProjectCode(orgId);
-      const ref = await projects.add(built.project);
+      const { ref, created } = await createProjectRecord(built.project);
+      if (!created) {
+        const existing = await ref.get();
+        return res.json({ project: { ...existing.data(), id: ref.id } });
+      }
       await saveProjectRelations(ref, built.project, built.notificationPartners);
       if (built.project.status === 'baseline_pending') {
         await queuePartnerNotifications(db, ref.id, built.project, built.notificationPartners);
@@ -851,7 +886,11 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
     if (req.body.scope !== 'plant_trees') fail(400, 'Choose Plant trees or Water Body Rejuvenation.');
     const { project, notificationPartners } = await buildTreeProject(req, { orgId, departmentId, org, c });
     project.projectCode = await allocateProjectCode(orgId);
-    const ref = await projects.add(project);
+    const { ref, created } = await createProjectRecord(project);
+    if (!created) {
+      const existing = await ref.get();
+      return res.json({ project: { ...existing.data(), id: ref.id } });
+    }
     await saveProjectRelations(ref, project, notificationPartners);
     await queuePartnerNotifications(db, ref.id, project, notificationPartners);
     await inAppNotifications.projectCreated({ projectId: ref.id, project, orgId }).catch((error) => {
@@ -1154,6 +1193,38 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
   }));
   router.get('/projects/:id', wrap(async (req, res) => {
     const { ref, project } = await loadProject(req);
+    if (req.query.view === 'overview' && project.scope === 'plant_trees') {
+      const key = JSON.stringify([ref.id, project.updatedAt || null, project.treeSequence || 0, project.piaTreeCarbonImpactDirty === true]);
+      if (!overviewCalculations.has(key)) {
+        const calculation = carbonImpact.calculateProject(ref.id, project)
+          .finally(() => overviewCalculations.delete(key));
+        overviewCalculations.set(key, calculation);
+      }
+      const impact = await overviewCalculations.get(key);
+      const summary = impact?.summary || null;
+      const { piaTreeCarbonImpact: _storedImpact, ...metadata } = project;
+      return res.json({ project: { ...metadata, id: ref.id, carbonImpact: summary,
+        plantedTreeCount: summary?.species?.reduce((sum, row) => sum + (Number(row.plantedCount) || 0), 0) ?? null } });
+    }
+    if (req.query.view === 'activity' && project.scope === 'plant_trees') {
+      const [activity, projectAudit, plantingAudit] = await Promise.all([
+        ref.collection('activity').orderBy('createdAt', 'desc').limit(100).get(),
+        ref.collection('auditLog').limit(100).get(),
+        db.collection('partnerPlantingAudit').where('projectId', '==', ref.id).limit(100).get(),
+      ]);
+      const records = [
+        ...activity.docs.map(serialise),
+        ...projectAudit.docs.map(doc => {
+          const item = serialise(doc);
+          return { ...item, type: item.eventType || item.type || 'project_updated', actorName: item.actorName || null };
+        }),
+        ...plantingAudit.docs.map(doc => {
+          const item = serialise(doc);
+          return { ...item, type: item.action || item.type || 'planting_review', detail: item.detail || item.target || '', actorName: item.actorName || null };
+        }),
+      ];
+      return res.json({ activity: sortLatest(records).slice(0, 200) });
+    }
     const isWaterBody = project.scope === 'water_body_rejuvenation';
     const treesPromise = isWaterBody
       ? Promise.resolve({ docs: [] })
