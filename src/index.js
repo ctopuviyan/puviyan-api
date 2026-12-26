@@ -79,6 +79,10 @@ morgan.token('url', req => (req.originalUrl || req.url).replace(/([?&]token=)[^&
 app.use(morgan(process.env.NODE_ENV === 'production' ? 'combined' : 'dev'));
 
 // Serve static files from public directory (testing UI)
+app.use(require('./services/public-tree.routes').createPublicTreeRouter({
+  db: require('./config/firebase.config').getPartnerFirestore(),
+  getBucket: require('./services/partner-tree-storage.service').getPartnerTreeBucket,
+}));
 app.use(express.static(path.join(__dirname, '../public')));
 
 // Health check endpoint
