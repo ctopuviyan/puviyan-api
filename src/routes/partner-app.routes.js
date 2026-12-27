@@ -532,6 +532,7 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
     res.set('Cache-Control', 'private, no-store').json(quote);
   }));
   router.get('/projects', wrap(async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
     const c = req.context;
     const requestedOrgId = req.query.orgId || null;
     if (requestedOrgId && requestedOrgId !== c.orgId && !c.collaborations?.[requestedOrgId]) assertOrg(c, requestedOrgId);
@@ -543,7 +544,8 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
       const partnerRelations = await db.collectionGroup('partners').where('partnerOrgId', '==', c.orgId).limit(500).get();
       const refs = [...new Map(partnerRelations.docs
         .filter(doc => ['implementation', 'supporting', 'assurance', 'managed_service'].includes(doc.data().partnerType))
-        .map(doc => doc.ref.parent.parent).filter(Boolean)
+        .map(doc => doc.ref.parent.parent)
+        .filter(ref => ref && ref.parent.path === 'partnerProjects')
         .map(ref => [ref.path, ref])).values()];
       // Firestore getAll batches reads and avoids one network round trip per relation.
       for (let i = 0; i < refs.length; i += 100) {
@@ -552,7 +554,7 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
     }
     const projectDocs = [...snapshots.flatMap(s => s.docs), ...assignedProjects].filter(doc => doc.exists);
     const deduped = new Map(projectDocs.map(doc => [doc.id, doc]));
-    const visible = [...deduped.values()].map(serialise).filter(p => (!c.departmentScoped || p.orgId !== c.orgId || c.departmentIds.includes(p.departmentId)) && (!c.collaborations?.[p.orgId] || Object.hasOwn(c.collaborations, p.orgId)));
+    const visible = [...deduped.values()].map(serialise).filter(p => !p.deletedAt && p.status !== 'deleted' && (!c.departmentScoped || p.orgId !== c.orgId || c.departmentIds.includes(p.departmentId)) && (!c.collaborations?.[p.orgId] || Object.hasOwn(c.collaborations, p.orgId)));
     const summaries = visible.map(project => {
       if (project.scope !== 'plant_trees') return project;
       const { piaTreeCarbonImpact: impact, ...rest } = project;
@@ -1192,6 +1194,7 @@ function createPartnerAppRouter({ db = getPartnerFirestore(), consumerDb = db, a
     res.json({ notifications: sortLatest([...notifications.values()]) });
   }));
   router.get('/projects/:id', wrap(async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
     const { ref, project } = await loadProject(req);
     if (req.query.view === 'overview' && project.scope === 'plant_trees') {
       const key = JSON.stringify([ref.id, project.updatedAt || null, project.treeSequence || 0, project.piaTreeCarbonImpactDirty === true]);

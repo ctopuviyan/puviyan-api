@@ -759,6 +759,11 @@ function createPlantingMonitoring({
           Date.parse(
             tree.data().nextCheckDueAt || dueAt(tree.data().capturedAt, 30),
           ) < now().getTime(),
+        canEditTree:
+          context.canWrite &&
+          (tree.data().createdByUid === context.uid || canReview(context)) &&
+          (!context.collaborations?.[p.data().orgId] ||
+            (context.providerCanWrite && context.collaborations[p.data().orgId] === "write")),
         canObserve:
           context.canWrite &&
           (!context.collaborations?.[p.data().orgId] ||
@@ -780,6 +785,8 @@ function createPlantingMonitoring({
         initial = await ref.get();
       if (!initial.exists) fail(404, "Planting not found.");
       if (initial.data().deleting) fail(409, "This tree is being deleted.");
+      if (input.replaceTreePhotos === true && initial.data().createdByUid !== context.uid && !canReview(context))
+        fail(403, "Only the recorder or an organisation reviewer can replace tree photos.");
       const data = captureMetadata(input, {
           tree: initial.data(),
           now: now().getTime(),
@@ -790,12 +797,15 @@ function createPlantingMonitoring({
           ...(contextPhoto ? [await inspectPhoto(contextPhoto)] : []),
         ];
       const fingerprint = sha(
-        JSON.stringify(data) + photos.map((p) => p.sha256).join(":"),
+        JSON.stringify(data) + (input.replaceTreePhotos === true ? ":replace_tree_photos:" : "") + photos.map((p) => p.sha256).join(":"),
       );
       const p = await projectRef.get();
       await assertPlantingProject(context, projectRef, p, true);
       if (data.photoEvidenceMode === "whole_and_leaf_v1" && !contextPhoto)
         fail(400, "A leaf detail photo is required.");
+      if (input.replaceTreePhotos === true && initial.data().kind !== "seed_spot" &&
+          (data.photoEvidenceMode !== "whole_and_leaf_v1" || !contextPhoto))
+        fail(400, "Whole plant and leaf photos are required for a tree photo retake.");
       const assessmentBaseline = {
         kind: initial.data().kind || "tree",
         stage: data.stage,
@@ -862,6 +872,9 @@ function createPlantingMonitoring({
                 ref.id,
               ),
               tree = current.data();
+            if (input.replaceTreePhotos === true &&
+                tree.createdByUid !== context.uid && !canReview(context))
+              fail(403, "Only the recorder or an organisation reviewer can replace tree photos.");
             if (
               Date.parse(data.capturedAt) <=
               Date.parse(tree.latestObservationAt || tree.capturedAt)
@@ -918,7 +931,14 @@ function createPlantingMonitoring({
             const createdAt = stamp();
             tx.create(obsRef, {
               ...data,
-              observationType: "follow_up",
+              observationType: input.replaceTreePhotos === true ? "photo_retake" : "follow_up",
+              ...(input.replaceTreePhotos === true ? {
+                replacedPhotoEvidence: {
+                  storagePath: tree.storagePath || null,
+                  contextStoragePath: tree.contextStoragePath || null,
+                  capturedAt: tree.capturedAt || null,
+                },
+              } : {}),
               createdByUid: context.uid,
               createdAt,
               storagePath: paths[0],
@@ -933,22 +953,31 @@ function createPlantingMonitoring({
               aiAssessment: { status: "not_configured" },
             });
             tx.update(ref, {
+              ...(input.replaceTreePhotos === true ? {
+                storagePath: paths[0], contextStoragePath: paths[1] || null,
+                perceptualHash: photos[0].perceptualHash,
+                photoEvidenceMode: data.photoEvidenceMode || null,
+                photoRetakenAt: data.capturedAt, photoRetakenByUid: context.uid,
+                ...(tree.retakeSource ? { retakeStatus: "captured" } : {}),
+              } : {}),
               ...(tree.retakeSource && !tree.storagePath ? {
                 storagePath: paths[0], contextStoragePath: paths[1] || null,
                 perceptualHash: photos[0].perceptualHash, capturedAt: data.capturedAt,
                 retakeStatus: "captured",
               } : {}),
+              ...(input.replaceTreePhotos === true ? {} : {
               flags: [...new Set([...(tree.flags || []).filter(f => !["outside_project_boundary", "gps_accuracy_over_20m"].includes(f)),
                 ...flags.filter(f => ["outside_project_boundary", "gps_accuracy_over_20m"].includes(f))])],
               validationRemarks: [...new Set([...(tree.validationRemarks || []).filter(f => !["location_outside_project_boundary", "gps_accuracy_over_20m"].includes(f)),
                 ...validationRemarks.filter(f => ["location_outside_project_boundary", "gps_accuracy_over_20m"].includes(f))])],
               latestObservationAt: data.capturedAt,
-              updatedAt: createdAt,
               latestReviewStatus: "pending",
-              observationCount: (tree.observationCount || 1) + 1,
               growthReminderDueAt: addUtcMonths(data.capturedAt),
               growthReminderStatus: "scheduled",
               growthReminderSentAt: null,
+              }),
+              updatedAt: createdAt,
+              observationCount: (tree.observationCount || 1) + 1,
               revision: (tree.revision || 1) + 1,
             });
             saveHashes(tx, photos, projectId, ref.id, obsRef.id);
@@ -957,7 +986,8 @@ function createPlantingMonitoring({
               usedAt: createdAt,
               recordId: obsRef.id,
             });
-            audit(tx, context, projectId, obsRef.id, "observation.created", {
+            audit(tx, context, projectId, obsRef.id,
+              input.replaceTreePhotos === true ? "planting.photos.retaken" : "observation.created", {
               treeId: ref.id,
               flags,
             });
@@ -1025,6 +1055,15 @@ function createPlantingMonitoring({
             : {}),
           revision: old.revision + 1,
         });
+        if (old.observationType === "photo_retake") {
+          tx.create(obsRef.collection("reviews").doc(), {
+            decision: body.decision, note, reviewedBy: context.uid, reviewedAt, manualOverrideReason,
+          });
+          audit(tx, context, projectId, obsId, "observation.reviewed", {
+            treeId, decision: body.decision, note, manualOverrideReason,
+          });
+          return { success: true, reviewStatus: body.decision };
+        }
         tx.update(ref, {
           updatedAt: reviewedAt,
           latestReviewStatus: body.decision,

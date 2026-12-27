@@ -225,3 +225,32 @@ test("an explicit AI non-plant result blocks the planting record before photo st
   );
   assert.equal(seed.created, true);
 });
+
+test("retaking photos updates the same tree and preserves earlier evidence", async () => {
+  const { db, c } = store();
+  db.data.set("partnerProjects/planting1", {orgId: "orgA", scope: "plant_trees", status: "active"});
+  const { files, getBucket } = memoryBucket();
+  const service = createPlantingMonitoring({db, getBucket});
+  const owner = c("admin"), treeId = "a".repeat(32);
+  const session = await service.beginCapture(owner, "planting1");
+  await service.baseline(owner, "planting1", metadata(treeId, session.id, -5000),
+    await image({r: 20, g: 120, b: 30}));
+  await service.confirmSpecies(owner, "planting1", treeId, {speciesSuggestion: "Mango"});
+  const before = await service.detail(owner, "planting1", treeId);
+  const retakeSession = await service.beginCapture(owner, "planting1", {plantingId: treeId});
+  const retake = {...metadata("b".repeat(32), retakeSession.id), replaceTreePhotos: true,
+    photoEvidenceMode: "whole_and_leaf_v1", leafTargetPoint: {x: 0.5, y: 0.5}};
+  const result = await service.observe(owner, "planting1", treeId, retake,
+    await image({r: 80, g: 160, b: 50}), await image({r: 120, g: 90, b: 40}));
+  assert.equal(result.created, true);
+  const after = await service.detail(owner, "planting1", treeId);
+  assert.equal(after.planting.id, treeId);
+  assert.equal(after.planting.species, "Mango");
+  assert.equal(after.planting.treeCode, before.planting.treeCode);
+  assert.equal(after.planting.nextCheckDueAt, before.planting.nextCheckDueAt);
+  assert.equal(after.planting.growthReminderDueAt, before.planting.growthReminderDueAt);
+  assert.notEqual(after.planting.photoUrl, before.planting.photoUrl);
+  assert.ok(after.planting.contextPhotoUrl);
+  assert.equal(files.size, 3);
+  assert.ok(after.observations.some(o => o.observationType === "photo_retake"));
+});
